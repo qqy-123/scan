@@ -7,9 +7,11 @@ source-code products leak themselves in resource paths like /wui/, /seeyon/,
 import asyncio
 import base64
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import mmh3
 
+from .net.policy import TargetNotAllowed, allow_evasion, validate_target_url
 from .probe import UA
 
 SHOT_DIR = Path(__file__).resolve().parent.parent / "screenshots"
@@ -25,6 +27,26 @@ KEEP_TYPES = {"document", "script", "stylesheet", "xhr", "fetch", "image",
 _pw = None
 _browser = None
 _lock = asyncio.Lock()
+
+
+def browser_proxy_url(proxy: str | None) -> str | None:
+    """Chromium supports SOCKS5 but accepts socks5:// rather than socks5h://."""
+    if not proxy:
+        return None
+    value = proxy.strip()
+    if value.lower().startswith("socks5h://"):
+        return "socks5://" + value[len("socks5h://"):]
+    return value
+
+
+def _page_favicon_url(page_url: str) -> str | None:
+    try:
+        parsed = urlsplit(page_url)
+    except ValueError:
+        return None
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return None
+    return f"{parsed.scheme}://{parsed.netloc}/favicon.ico"
 
 CHALLENGE_HINTS = ("just a moment", "cf-chl", "challenge-platform", "安全检查中",
                    "window._cf_chl_opt", "safedog", "verify you are human",
@@ -246,7 +268,28 @@ async def capture(url: str, shot_path: Path | None, js_globals: list,
         return {"ok": False, "error": f"capture timeout {CAPTURE_TIMEOUT}s",
                 "packets": [], "html": "", "script_src": [], "js": {},
                 "dom": {}, "title": "", "favicon_hash": None,
-                "challenge": False}
+                "challenge": False, "screenshot": False}
+
+
+async def _save_screenshot(page, shot_path: Path) -> bool:
+    shot_path.parent.mkdir(parents=True, exist_ok=True)
+    for attempt in range(2):
+        try:
+            await page.screenshot(path=str(shot_path))
+            if shot_path.is_file():
+                size = shot_path.stat().st_size
+                if attempt == 0 and 0 < size < 9_000:
+                    await page.wait_for_timeout(3000)
+                    continue
+                if size > 0:
+                    return True
+        except Exception:
+            break
+    try:
+        shot_path.unlink()
+    except (FileNotFoundError, IsADirectoryError):
+        pass
+    return False
 
 
 async def _capture_impl(url: str, shot_path: Path | None, js_globals: list,
@@ -270,6 +313,8 @@ async def _capture_impl(url: str, shot_path: Path | None, js_globals: list,
         "title": "",
         "favicon_hash": None,
         "challenge": False,
+        "screenshot": False,
+        "blocked_requests": 0,
     }
     packets = out["packets"]
     done_events = []
@@ -279,9 +324,25 @@ async def _capture_impl(url: str, shot_path: Path | None, js_globals: list,
         ctx = await browser.new_context(
             ignore_https_errors=True, viewport=VIEWPORT, user_agent=UA,
             extra_http_headers=headers or None,
-            proxy={"server": proxy} if proxy else None,
+            proxy={"server": browser_proxy_url(proxy)} if proxy else None,
         )
         page = await ctx.new_page()
+
+        async def enforce_target_policy(route):
+            request_url = route.request.url
+            if request_url.startswith(("http://", "https://")):
+                try:
+                    if proxy:
+                        await validate_target_url(request_url, via_proxy=True)
+                    else:
+                        await validate_target_url(request_url)
+                except TargetNotAllowed:
+                    out["blocked_requests"] += 1
+                    await route.abort("blockedbyclient")
+                    return
+            await route.continue_()
+
+        await page.route("**/*", enforce_target_policy)
 
         # landing pages that redirect into file downloads (APK/zip) would
         # make ctx.close() wait on the download — cancel them outright
@@ -318,17 +379,18 @@ async def _capture_impl(url: str, shot_path: Path | None, js_globals: list,
                 # interactive captcha (/_guard/ click-in-order etc.) —
                 # try solving it so signals/screenshot see the real page;
                 # reload once for a fresh captcha if the first attempt fails
-                for _attempt in range(2):
-                    if await _solve_guard_captcha(page):
-                        break
-                    if _attempt == 0:
-                        try:
-                            await page.reload(
-                                wait_until="domcontentloaded", timeout=30000
-                            )
-                        except Exception:
-                            pass
-                        await page.wait_for_timeout(8000)
+                if allow_evasion():
+                    for _attempt in range(2):
+                        if await _solve_guard_captcha(page):
+                            break
+                        if _attempt == 0:
+                            try:
+                                await page.reload(
+                                    wait_until="domcontentloaded", timeout=30000
+                                )
+                            except Exception:
+                                pass
+                            await page.wait_for_timeout(8000)
                 html = await page.content()
                 out["challenge"] = any(
                     h in html.lower() for h in CHALLENGE_HINTS
@@ -388,31 +450,28 @@ async def _capture_impl(url: str, shot_path: Path | None, js_globals: list,
                 pass
 
         if shot_path is not None:
-            shot_path.parent.mkdir(parents=True, exist_ok=True)
-            for _try in range(2):
-                try:
-                    await page.screenshot(path=str(shot_path))
-                    # a solid-color page compresses to a few KB — give it one
-                    # settle window (JS redirect / lazy render) and reshoot
-                    if _try == 0 and shot_path.stat().st_size < 9_000:
-                        await page.wait_for_timeout(3000)
-                        continue
-                    break
-                except Exception:
-                    break
+            # a solid-color page compresses to a few KB — give it one
+            # settle window (JS redirect / lazy render) and reshoot
+            out["screenshot"] = await _save_screenshot(page, shot_path)
 
         # favicon from the page's declared icon, fallback /favicon.ico
         icon_url = await page.evaluate(
-            "() => { const l = document.querySelector('link[rel~=\"icon\"],link[rel=\"shortcut icon\"]');"
+            "() => { const l = document.querySelector("
+            "'link[rel~=\"icon\"],link[rel=\"shortcut icon\"]');"
             " return l ? l.href : null; }"
-        ) or (str(page.url).split("/")[0] + "//" + str(page.url).split("/")[2] + "/favicon.ico")
-        try:
-            icon_resp = await ctx.request.get(icon_url)
-            if icon_resp.ok:
-                body = await icon_resp.body()
-                out["favicon_hash"] = mmh3.hash(base64.encodebytes(body))
-        except Exception:
-            pass
+        ) or _page_favicon_url(str(page.url))
+        if icon_url:
+            try:
+                if proxy:
+                    await validate_target_url(icon_url, via_proxy=True)
+                else:
+                    await validate_target_url(icon_url)
+                icon_resp = await ctx.request.get(icon_url)
+                if icon_resp.ok:
+                    body = await icon_resp.body()
+                    out["favicon_hash"] = mmh3.hash(base64.encodebytes(body))
+            except Exception:
+                pass
         out["final_url"] = page.url
 
         if done_events:

@@ -41,14 +41,13 @@ export default function SettingsPage() {
         if (!payload[k] || String(payload[k]).includes("****")) delete payload[k];
       }
       if (newPassword) {
-        if (newPassword.length < 6) { msg.err("密码至少 6 位"); setSaving(false); return; }
+        if (newPassword.length < 12) { msg.err("密码至少 12 位"); setSaving(false); return; }
         payload.new_password = newPassword;
       }
       const data = await api.updateSettings(payload);
       setForm((f: any) => ({ ...f, ...data }));
       if (newPassword) {
         msg.ok("密码已修改，请重新登录");
-        localStorage.removeItem("scan_token");
         setTimeout(() => (location.href = "/login/"), 800);
         return;
       }
@@ -110,12 +109,15 @@ export default function SettingsPage() {
                 <Switch checked={!!form[k]} onChange={(v) => setForm({ ...form, [k]: v })} />
               </div>
             ))}
-            <Field label="出站代理（扫描流量走代理；Host碰撞/源站探测为直连 IP 不受代理影响）">
-              <input className="ipt w-full max-w-[420px]"
-                placeholder="http://127.0.0.1:8080 或 socks5://127.0.0.1:1080，留空直连"
+            <Field label="出站代理池（每行一个 HTTP/SOCKS5 代理；失败自动轮换节点，留空直连）">
+              <textarea className="ipt w-full max-w-[520px] min-h-[120px] font-mono text-[12px]"
+                placeholder={"socks5h://1.2.3.4:1080\nsocks5h://5.6.7.8:1080"}
                 value={form.proxy || ""}
                 onChange={(e) => setForm({ ...form, proxy: e.target.value })} />
             </Field>
+            <div className="text-[11.5px] text-[var(--fg-3)] -mt-2 mb-3">
+              已配置 {String(form.proxy || "").split(/[\n,]+/).filter((v) => v.trim()).length} 个代理节点；探测前会先做可用性检查，失活节点冷却后自动跳过。
+            </div>
             <div className="border-t border-[var(--border)] my-3" />
             <Field label="平台登录密码（修改后需要重新登录，至少 6 位；留空则不修改）">
               <input type="password" className="ipt w-full max-w-[320px]"

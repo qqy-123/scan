@@ -45,8 +45,9 @@ export function ExposureScanModal({
   const [starting, setStarting] = useState(false);
 
   const active = project || picked;
-  const targetCount = active?.targets?.length || 0;
-  const aliveCount = (active?.targets || []).filter((t: any) => t.alive).length;
+  const targetCount = active?.target_count ?? active?.targets?.length ?? 0;
+  const aliveCount =
+    active?.alive_count ?? (active?.targets || []).filter((t: any) => t.alive).length;
 
   useEffect(() => {
     if (!open) return;
@@ -64,7 +65,7 @@ export function ExposureScanModal({
   const pickProject = async (id: number) => {
     setPicked(null);
     if (!id) return;
-    setPicked(await api.getProject(id));
+    setPicked(await api.projectSummary(id));
   };
 
   const toggleKind = (v: string, on: boolean) =>

@@ -16,8 +16,7 @@ function LoginForm() {
     if (!pw) return;
     setLoading(true);
     try {
-      const data = await api.login(pw);
-      localStorage.setItem("scan_token", data.token);
+      await api.login(pw);
       router.push(next.startsWith("/") ? next : "/dashboard/");
     } catch (err: any) {
       msg.err(err.message === "401" ? "密码错误" : `登录失败：${err.message}`);

@@ -168,8 +168,8 @@ async function save() {
       if (!payload[k] || payload[k].includes('****')) delete payload[k]
     }
     if (newPassword.value) {
-      if (newPassword.value.length < 6) {
-        message.warning('密码至少 6 位')
+      if (newPassword.value.length < 12) {
+        message.warning('密码至少 12 位')
         return
       }
       payload.new_password = newPassword.value
@@ -178,7 +178,6 @@ async function save() {
     Object.assign(form, data)
     if (newPassword.value) {
       message.success('密码已修改，请重新登录')
-      localStorage.removeItem('scan_token')
       setTimeout(() => (location.href = '/login'), 800)
       return
     }

@@ -2,8 +2,12 @@
 sample site and turn them into a reusable rule saved in rules/custom.json."""
 
 import json
+import os
 import re
+import tempfile
+import threading
 from collections import Counter
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
@@ -11,6 +15,12 @@ from . import fingerprint as fp
 from . import probe, traffic
 
 CUSTOM_RULES = Path(__file__).resolve().parent.parent / "rules" / "custom.json"
+_CUSTOM_LOCK = threading.RLock()
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows has no flock
+    fcntl = None
 
 ATTR_RE = re.compile(r'(?:src|href)\s*=\s*["\']([^"\']+)["\']', re.I)
 
@@ -159,7 +169,9 @@ async def extract(url: str, client=None) -> dict:
             return {"ok": False, "error": resp["error"], "url": url}
 
         # browser pass for richer candidates (all triggered packet URLs)
-        cap = await traffic.capture(resp["final_url"], None, [], [])
+        cap = await traffic.capture(
+            resp["final_url"], None, [], [], proxy=resp.get("proxy")
+        )
         if cap["ok"]:
             signals = fp.signals_from_capture(cap, resp)
             html = signals["html"]
@@ -252,29 +264,69 @@ def build_rule(name: str, selected: dict, category: str = "自定义") -> dict:
 def load_custom() -> list:
     if not CUSTOM_RULES.exists():
         return []
-    return json.loads(CUSTOM_RULES.read_text(encoding="utf-8"))
+    rules = json.loads(CUSTOM_RULES.read_text(encoding="utf-8"))
+    if not isinstance(rules, list):
+        raise ValueError("custom rules file must contain a JSON list")
+    return rules
+
+
+@contextmanager
+def _custom_file_lock():
+    with _CUSTOM_LOCK:
+        lock_file = None
+        if fcntl is not None:
+            CUSTOM_RULES.parent.mkdir(parents=True, exist_ok=True)
+            lock_path = CUSTOM_RULES.parent / f".{CUSTOM_RULES.name}.lock"
+            lock_file = lock_path.open("a+", encoding="utf-8")
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if lock_file is not None:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                lock_file.close()
+
+
+def _write_custom(rules: list):
+    """Atomically replace custom.json so workers never observe a partial JSON."""
+    CUSTOM_RULES.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(rules, ensure_ascii=False, indent=2)
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{CUSTOM_RULES.name}.",
+        suffix=".tmp",
+        dir=str(CUSTOM_RULES.parent),
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_name, CUSTOM_RULES)
+    finally:
+        try:
+            os.unlink(temp_name)
+        except FileNotFoundError:
+            pass
 
 
 def save_custom(rule: dict):
-    rules = load_custom()
-    rules = [r for r in rules if r.get("name") != rule["name"]]
-    rules.append(rule)
-    CUSTOM_RULES.write_text(
-        json.dumps(rules, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    fp.reload()
+    with _custom_file_lock():
+        rules = load_custom()
+        rules = [r for r in rules if r.get("name") != rule["name"]]
+        rules.append(rule)
+        _write_custom(rules)
+        fp.reload()
 
 
 def delete_custom(name: str) -> bool:
-    rules = load_custom()
-    kept = [r for r in rules if r.get("name") != name]
-    if len(kept) == len(rules):
-        return False
-    CUSTOM_RULES.write_text(
-        json.dumps(kept, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    fp.reload()
-    return True
+    with _custom_file_lock():
+        rules = load_custom()
+        kept = [r for r in rules if r.get("name") != name]
+        if len(kept) == len(rules):
+            return False
+        _write_custom(kept)
+        fp.reload()
+        return True
 
 
 def set_disabled(name: str, disabled: bool):
@@ -283,23 +335,24 @@ def set_disabled(name: str, disabled: bool):
     For custom rules the flag toggles on the existing entry; for built-ins a
     {"name": ..., "_disabled": true} override entry is appended.
     """
-    rules = load_custom()
-    entry = next((r for r in rules if r.get("name") == name), None)
-    if disabled:
-        if entry is None:
-            rules.append({"name": name, "_disabled": True})
+    with _custom_file_lock():
+        rules = load_custom()
+        entry = next((r for r in rules if r.get("name") == name), None)
+        if disabled:
+            if entry is None:
+                rules.append({"name": name, "_disabled": True})
+            else:
+                entry["_disabled"] = True
         else:
-            entry["_disabled"] = True
-    else:
-        if entry is None:
-            return  # nothing to enable
-        entry.pop("_disabled", None)
-        if not any(k for k in entry if k not in ("name", "category", "_file")):
-            rules = [r for r in rules if r is not entry]  # pure stub -> drop
-    CUSTOM_RULES.write_text(
-        json.dumps(rules, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    fp.reload()
+            if entry is None:
+                return  # nothing to enable
+            entry.pop("_disabled", None)
+            if not any(
+                k for k in entry if k not in ("name", "category", "_file")
+            ):
+                rules = [r for r in rules if r is not entry]  # pure stub -> drop
+        _write_custom(rules)
+        fp.reload()
 
 
 def is_disabled(name: str) -> bool:

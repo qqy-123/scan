@@ -1,5 +1,7 @@
 "use client";
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Suspense, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState,
+} from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
@@ -7,6 +9,7 @@ import {
 } from "lucide-react";
 import { api } from "@/lib/api";
 import { fmtTime, setIfChanged } from "@/lib/fmt";
+import { usePolling } from "@/lib/use-polling";
 import { parseFps, FpTags } from "@/components/fp-tags";
 import {
   Checkbox, Chip, Confirm, Empty, Modal, Popover, Progress, Radio,
@@ -27,39 +30,93 @@ const expKindColor = (k: string) =>
      host: "volcano", net: "green", origin: "red", takeover: "red",
      wayback: "geekblue", port: "orange" }) as Record<string, string>)[k] || "default";
 
-function parseCodeRange(v: string): [number, number] | null {
-  v = (v || "").trim().toLowerCase();
-  if (!v) return null;
-  let m = v.match(/^(\d)xx$/);
-  if (m) return [+m[1] * 100, +m[1] * 100 + 99];
-  m = v.match(/^(\d{3})\s*-\s*(\d{3})$/);
-  if (m) return [+m[1], +m[2]];
-  if (/^\d{3}$/.test(v)) return [+v, +v];
-  return null;
-}
-
 const statusTag = (s: string) =>
   s === "running" ? <Tag color="processing" className="pulsing">进行中</Tag>
+  : s === "queued" ? <Tag color="processing">排队中</Tag>
   : s === "done" ? <Tag color="green">done</Tag>
+  : s === "cancelled" ? <Tag>已取消</Tag>
   : <Tag color="red">{s}</Tag>;
+
+const activeStatus = (s: string) => ["queued", "running"].includes(s);
 
 function ProjectDetail() {
   const router = useRouter();
   const sp = useSearchParams();
   const pid = Number(sp.get("id"));
   const [project, setProject] = useState<any>(null);
-  const [running, setRunning] = useState<any>(null);
   const [tab, setTab] = useState(sp.get("tab") || "targets");
-  const [expRuns, setExpRuns] = useState<any[]>([]);
-  const timer = useRef<ReturnType<typeof setInterval> | null>(null);
-  const expTimer = useRef<ReturnType<typeof setInterval> | null>(null);
+  const [expRows, setExpRows] = useState<any[]>([]);
+  const [expTotal, setExpTotal] = useState(0);
+  const [expNextCursor, setExpNextCursor] = useState<string | null>(null);
+  const [expActiveCount, setExpActiveCount] = useState(0);
+  const [expLoading, setExpLoading] = useState(true);
+  const [expSize, setExpSize] = useState(20);
+  const [expPager, setExpPager] = useState<{
+    key: string;
+    cursor: string | null;
+    history: (string | null)[];
+  }>({ key: "", cursor: null, history: [] });
+  const targetRequest = useRef(0);
+  const scanRequest = useRef(0);
+  const expRequest = useRef(0);
+  const wasRunning = useRef(false);
+
+  /* exposure tab (server paginated) */
+  const expFilterKey = `${pid}:${expSize}`;
+  const activeExpPager =
+    expPager.key === expFilterKey
+      ? expPager
+      : { key: expFilterKey, cursor: null, history: [] };
+  const expCursor = activeExpPager.cursor;
+  const expHistory = activeExpPager.history;
+  const expPage = expHistory.length + 1;
 
   /* targets tab state (URL-synced) */
   const [targetSel, setTargetSel] = useState<(number | string)[]>([]);
   const [targetFilter, setTargetFilter] = useState(sp.get("tf") || "all");
   const [codeFilter, setCodeFilter] = useState(sp.get("tcode") || "");
-  const [tpage, setTpage] = useState(Math.max(1, Number(sp.get("tpage")) || 1));
   const [tsize, setTsize] = useState(Number(sp.get("tsize")) || 20);
+  const [targetRows, setTargetRows] = useState<any[]>([]);
+  const [targetTotal, setTargetTotal] = useState(0);
+  const [targetNextCursor, setTargetNextCursor] = useState<string | null>(null);
+  const [targetPager, setTargetPager] = useState<{
+    key: string;
+    cursor: string | null;
+    history: (string | null)[];
+  }>({ key: "", cursor: null, history: [] });
+  const [targetLoading, setTargetLoading] = useState(true);
+  const deferredCodeRaw = useDeferredValue(codeFilter.trim());
+  const deferredCode = /^(\d{3}|[1-5]xx|\d{3}\s*-\s*\d{3})$/i.test(deferredCodeRaw)
+    ? deferredCodeRaw
+    : "";
+  const targetFilterKey = `${pid}:${tsize}:${targetFilter}:${deferredCode}`;
+  const activeTargetPager =
+    targetPager.key === targetFilterKey
+      ? targetPager
+      : { key: targetFilterKey, cursor: null, history: [] };
+  const targetCursor = activeTargetPager.cursor;
+  const targetHistory = activeTargetPager.history;
+  const tpage = targetHistory.length + 1;
+
+  /* scans tab (server paginated) */
+  const [scanRows, setScanRows] = useState<any[]>([]);
+  const [scanTotal, setScanTotal] = useState(0);
+  const [scanNextCursor, setScanNextCursor] = useState<string | null>(null);
+  const [scanPager, setScanPager] = useState<{
+    key: string;
+    cursor: string | null;
+    history: (string | null)[];
+  }>({ key: "", cursor: null, history: [] });
+  const [scanLoading, setScanLoading] = useState(true);
+  const [scanSize, setScanSize] = useState(20);
+  const scanFilterKey = `${pid}:${scanSize}`;
+  const activeScanPager =
+    scanPager.key === scanFilterKey
+      ? scanPager
+      : { key: scanFilterKey, cursor: null, history: [] };
+  const scanCursor = activeScanPager.cursor;
+  const scanHistory = activeScanPager.history;
+  const scanPage = scanHistory.length + 1;
 
   /* modals */
   const [showImport, setShowImport] = useState(false);
@@ -81,18 +138,73 @@ function ProjectDetail() {
   const [editTarget, setEditTarget] = useState<any>(null);
   const [editTargetUrl, setEditTargetUrl] = useState("");
 
-  const expRunning = expRuns.some((r) => r.status === "running");
+  const expRunning = expActiveCount > 0;
+  const running = project?.running || null;
+  const isRunning = Boolean(running);
 
   /* ---------- data ---------- */
-  const loadExposure = useCallback(async () => {
-    const runs = await api.listExposure(pid);
-    setIfChanged(setExpRuns, runs);
+  const loadExposure = useCallback(async (atCursor: string | null, showLoading = false) => {
+    const request = ++expRequest.current;
+    if (showLoading) setExpLoading(true);
+    try {
+      const data = await api.exposureRuns({
+        project_id: pid,
+        cursor: atCursor,
+        limit: expSize,
+      });
+      if (request !== expRequest.current) return;
+      setExpRows(data.items || []);
+      setExpTotal(data.filtered_total || 0);
+      setExpNextCursor(data.next_cursor || null);
+      setExpActiveCount(data.active_count || 0);
+    } finally {
+      if (request === expRequest.current) setExpLoading(false);
+    }
+  }, [pid, expSize]);
+
+  const loadSummary = useCallback(async () => {
+    const data = await api.projectSummary(pid);
+    setIfChanged(setProject, data);
   }, [pid]);
 
-  const load = useCallback(async () => {
-    const data = await api.getProject(pid);
-    setIfChanged(setProject, data);
-    setIfChanged(setRunning, data.running);
+  const loadTargets = useCallback(async (atCursor: string | null, showLoading = false) => {
+    const request = ++targetRequest.current;
+    if (showLoading) setTargetLoading(true);
+    try {
+      const data = await api.projectTargets(pid, {
+        cursor: atCursor,
+        limit: tsize,
+        state: targetFilter as "all" | "alive" | "dead" | "unscanned",
+        code: deferredCode,
+      });
+      if (request !== targetRequest.current) return;
+      setTargetRows(data.items || []);
+      setTargetTotal(data.filtered_total || 0);
+      setTargetNextCursor(data.next_cursor || null);
+    } finally {
+      if (request === targetRequest.current) setTargetLoading(false);
+    }
+  }, [pid, tsize, targetFilter, deferredCode]);
+
+  const loadScans = useCallback(async (atCursor: string | null, showLoading = false) => {
+    const request = ++scanRequest.current;
+    if (showLoading) setScanLoading(true);
+    try {
+      const data = await api.projectScans(pid, {
+        cursor: atCursor,
+        limit: scanSize,
+      });
+      if (request !== scanRequest.current) return;
+      setScanRows(data.items || []);
+      setScanTotal(data.filtered_total || 0);
+      setScanNextCursor(data.next_cursor || null);
+    } finally {
+      if (request === scanRequest.current) setScanLoading(false);
+    }
+  }, [pid, scanSize]);
+
+  useEffect(() => {
+    loadSummary().catch(() => {});
     if (!settingsLoaded.current) {
       settingsLoaded.current = true;
       api.getSettings().then((s) =>
@@ -104,64 +216,58 @@ function ProjectDetail() {
           concurrency: s.concurrency,
         })));
     }
-    loadExposure();
-    const ids = new Set((data.targets || []).map((t: any) => t.id));
-    setTargetSel((sel) => sel.filter((id) => ids.has(id)));
-    if (data.running && !timer.current) {
-      timer.current = setInterval(async () => {
-        await load();
-      }, 2500);
-    }
-  }, [pid, loadExposure]);
+  }, [pid, loadSummary]);
 
-  useEffect(() => { load(); }, [load]);
   useEffect(() => {
-    if (!running && timer.current) {
-      clearInterval(timer.current);
-      timer.current = null;
-      if (project) msg.ok("扫描完成");
-    }
-  }, [running]); // eslint-disable-line react-hooks/exhaustive-deps
+    loadExposure(expCursor, true).catch(() => {});
+  }, [loadExposure, expCursor]);
+
   useEffect(() => {
-    const busy = expRuns.some((r) => r.status === "running" || r.deep_status === "running");
-    if (busy && !expTimer.current) {
-      expTimer.current = setInterval(loadExposure, 4000);
-    } else if (!busy && expTimer.current) {
-      clearInterval(expTimer.current);
-      expTimer.current = null;
-    }
-  }, [expRuns, loadExposure]);
-  useEffect(() => () => {
-    if (timer.current) clearInterval(timer.current);
-    if (expTimer.current) clearInterval(expTimer.current);
-  }, []);
+    if (tab === "targets") loadTargets(targetCursor, true).catch(() => {});
+  }, [tab, targetCursor, loadTargets]);
 
-  /* ---------- derived ---------- */
-  const latest = project?.latest || {};
-  const aliveCount = Object.values(latest).filter((r: any) => r.alive).length;
-  const deadCount = Object.values(latest).filter((r: any) => !r.alive).length;
-  const unscannedCount = (project?.targets?.length || 0) - aliveCount - deadCount;
+  useEffect(() => {
+    if (tab === "scans") loadScans(scanCursor, true).catch(() => {});
+  }, [tab, scanCursor, loadScans]);
 
-  const targetRows = useMemo(
-    () => (project?.targets || []).map((t: any) => {
-      const l = latest[String(t.id)] || null;
-      return { ...t, latest: l, fps: l ? parseFps(l.fingerprints) : [] };
-    }),
-    [project, latest],
+  usePolling(
+    async () => {
+      await loadSummary();
+      if (tab === "targets") await loadTargets(targetCursor);
+      if (tab === "scans") await loadScans(scanCursor);
+    },
+    3000,
+    isRunning,
   );
 
-  const filteredTargets = useMemo(() => {
-    let rows = targetRows;
-    if (targetFilter === "alive") rows = rows.filter((r: any) => r.latest?.alive);
-    else if (targetFilter === "dead") rows = rows.filter((r: any) => r.latest && !r.latest.alive);
-    else if (targetFilter === "unscanned") rows = rows.filter((r: any) => !r.latest);
-    const range = parseCodeRange(codeFilter);
-    if (range) rows = rows.filter((r: any) => {
-      const c = r.latest?.status_code;
-      return c != null && c >= range[0] && c <= range[1];
-    });
-    return rows;
-  }, [targetRows, targetFilter, codeFilter]);
+  useEffect(() => {
+    if (wasRunning.current && !isRunning) {
+      msg.ok("扫描完成");
+      if (tab === "targets") loadTargets(targetCursor).catch(() => {});
+      if (tab === "scans") loadScans(scanCursor).catch(() => {});
+    }
+    wasRunning.current = isRunning;
+  }, [isRunning, tab, targetCursor, scanCursor, loadTargets, loadScans]);
+
+  usePolling(() => loadExposure(expCursor), 4000, expRunning);
+
+  /* ---------- derived ---------- */
+  const aliveCount = project?.alive_count || 0;
+  const deadCount = project?.dead_count || 0;
+  const unscannedCount = project?.unscanned_count || 0;
+
+  const targetView = useMemo(
+    () => targetRows.map((t: any, index: number) => {
+      const l = t.latest || null;
+      return {
+        ...t,
+        latest: l,
+        fps: l ? parseFps(l.fingerprints) : [],
+        _rowIndex: (tpage - 1) * tsize + index + 1,
+      };
+    }),
+    [targetRows, tpage, tsize],
+  );
 
   /* URL query sync for targets tab */
   useEffect(() => {
@@ -179,20 +285,62 @@ function ProjectDetail() {
     if (qs !== cur) router.replace(`/project/?${qs}`, { scroll: false });
   }, [tab, tpage, tsize, targetFilter, codeFilter]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  useEffect(() => { setTpage(1); }, [targetFilter, codeFilter]);
-
   /* ---------- actions ---------- */
+  const refresh = () => {
+    loadSummary().catch(() => {});
+    if (tab === "targets") loadTargets(targetCursor).catch(() => {});
+    if (tab === "scans") loadScans(scanCursor).catch(() => {});
+    if (tab === "exposure") refreshExposure();
+  };
+
+  const resetExposureToFirst = useCallback(() => {
+    setExpPager({ key: expFilterKey, cursor: null, history: [] });
+    if (expCursor === null) loadExposure(null, true).catch(() => {});
+  }, [expCursor, expFilterKey, loadExposure]);
+
+  const refreshExposure = useCallback(() => {
+    loadExposure(expCursor).catch(() => {});
+  }, [expCursor, loadExposure]);
+
+  const startDeepExposure = useCallback(async (rid: number) => {
+    try {
+      await api.deepScanExposure(rid, 120);
+      msg.ok("攻击面深扫已开始（指纹+截图）");
+      await loadExposure(expCursor);
+    } catch (e: any) {
+      msg.err(e.message || "启动失败");
+    }
+  }, [expCursor, loadExposure]);
+
+  const removeExposure = useCallback(async (rid: number) => {
+    await api.deleteExposure(rid);
+    if (expHistory.length > 0) {
+      const previous = expHistory[expHistory.length - 1] ?? null;
+      setExpPager({
+        key: expFilterKey,
+        cursor: previous,
+        history: expHistory.slice(0, -1),
+      });
+    } else {
+      await loadExposure(null, true);
+    }
+  }, [expFilterKey, expHistory, loadExposure]);
+
   const delSelected = async () => {
     if (!targetSel.length) return;
     const res = await api.batchDeleteTargets(targetSel as number[]);
     msg.ok(`已删除 ${res.deleted} 个目标`);
     setTargetSel([]);
-    load();
+    setTargetPager({ key: targetFilterKey, cursor: null, history: [] });
+    loadSummary().catch(() => {});
+    loadTargets(null).catch(() => {});
   };
   const delTarget = async (tid: number) => {
     await api.deleteTarget(tid);
     setTargetSel((s) => s.filter((id) => id !== tid));
-    load();
+    setTargetPager({ key: targetFilterKey, cursor: null, history: [] });
+    loadSummary().catch(() => {});
+    loadTargets(null).catch(() => {});
   };
   const startScan = async (opts?: any) => {
     const o = opts || { ...scanOpts };
@@ -201,7 +349,7 @@ function ProjectDetail() {
       await api.createScan(pid, o);
       setShowScan(false);
       msg.ok("扫描已开始");
-      load();
+      refresh();
     } catch (e: any) {
       msg.err(e.message || "启动失败");
     }
@@ -228,7 +376,7 @@ function ProjectDetail() {
       setShowImport(false);
       setImportText("");
       setImportFiles([]);
-      load();
+      refresh();
     } catch (e: any) {
       msg.err(e.message || "导入失败");
     }
@@ -237,7 +385,7 @@ function ProjectDetail() {
   /* ---------- columns ---------- */
   const targetCols = useMemo<Col<any>[]>(() => [
     { key: "idx", title: "#", width: 50, fixed: true,
-      render: (_r, i) => <span className="muted">{i + 1}</span> },
+      render: (t) => <span className="muted">{t._rowIndex}</span> },
     { key: "url", title: "URL", fixed: true,
       render: (t) => (
         <span className="mono text-[12.5px]" style={{ wordBreak: "break-all" }}>{t.url}</span>
@@ -304,7 +452,7 @@ function ProjectDetail() {
       render: (s) => <Tag color={s.kind === "rescan" ? "purple" : "blue"}>
         {s.kind === "rescan" ? "二次扫描" : "全量扫描"}</Tag> },
     { key: "status", title: "状态", width: 130,
-      render: (s) => s.status === "running"
+      render: (s) => activeStatus(s.status)
         ? <Tag color="processing" className="pulsing">
             {s.stage === "reverify" ? "复核中" : `${s.done}/${s.total}`}
           </Tag>
@@ -318,7 +466,7 @@ function ProjectDetail() {
     { key: "op", title: "操作", width: 90,
       render: (s) => (
         <Link href={`/scans/?id=${s.id}`} onClick={(e) => e.stopPropagation()}>
-          <button className="btn btn-sm" disabled={s.status === "running"}>查看</button>
+          <button className="btn btn-sm" disabled={activeStatus(s.status)}>查看</button>
         </Link>
       ) },
   ], []);
@@ -358,43 +506,38 @@ function ProjectDetail() {
         );
       } },
     { key: "status", title: "状态", width: 190,
-      render: (r) => r.status === "running"
+      render: (r) => activeStatus(r.status)
         ? <><Tag color="processing" className="pulsing">{r.done}/{r.total}</Tag>
             {r.stage && <span className="text-[11.5px] text-[var(--fg-3)] ml-1">{r.stage}</span>}</>
         : statusTag(r.status) },
     { key: "found", title: "发现", width: 80,
       render: (r) => <span style={{ color: r.found ? "var(--red)" : "inherit" }}>{r.found}</span> },
     { key: "deep", title: "深扫", width: 140,
-      render: (r) => r.deep_status === "running"
+      render: (r) => activeStatus(r.deep_status)
         ? <Tag color="processing" className="pulsing">深扫中 {r.deep_done}/{r.deep_total}</Tag>
         : r.deep_status === "done" ? <Tag color="green">已深扫</Tag>
         : r.deep_status === "failed" ? <Tag color="red">深扫失败</Tag>
+        : r.deep_status === "cancelled" ? <Tag>已取消</Tag>
         : <span className="muted">-</span> },
     { key: "started_at", title: "开始时间", width: 160, render: (r) => fmtTime(r.started_at) },
     { key: "finished_at", title: "结束时间", width: 160, render: (r) => fmtTime(r.finished_at) },
     { key: "op", title: "操作", width: 190,
       render: (r) => (
         <div className="flex gap-1" onClick={(e) => e.stopPropagation()}>
-          {r.status === "done" && r.deep_status !== "running" && (
-            <button className="btn btn-sm" onClick={async () => {
-              try {
-                await api.deepScanExposure(r.id, 120);
-                msg.ok("攻击面深扫已开始（指纹+截图）");
-                loadExposure();
-              } catch (e: any) { msg.err(e.message || "启动失败"); }
-            }}>{r.deep_status === "done" ? "重新深扫" : "深扫"}</button>
+          {r.status === "done" && !activeStatus(r.deep_status) && (
+            <button className="btn btn-sm" onClick={() => startDeepExposure(r.id)}>
+              {r.deep_status === "done" ? "重新深扫" : "深扫"}
+            </button>
           )}
           <Link href={`/exposure/?run=${r.id}`}>
             <button className="btn btn-sm" disabled={r.status !== "done"}>查看</button>
           </Link>
-          <Confirm title="删除该次测绘及结果？" onOk={async () => {
-            await api.deleteExposure(r.id); loadExposure();
-          }}>
+          <Confirm title="删除该次测绘及结果？" onOk={() => removeExposure(r.id)}>
             <button className="btn btn-sm btn-danger">删除</button>
           </Confirm>
         </div>
       ) },
-  ], [loadExposure]);
+  ], [removeExposure, startDeepExposure]);
 
   if (!project) return <div className="py-20 text-center muted">加载中…</div>;
 
@@ -420,11 +563,11 @@ function ProjectDetail() {
             <div className="text-[12.5px] text-[var(--fg-3)] mt-1">{project.description}</div>
           </div>
           {[
-            ["目标", project.targets?.length || 0, undefined],
+            ["目标", project.target_count || 0, undefined],
             ["存活", aliveCount, "var(--green)"],
             ["失活", deadCount, "var(--red)"],
             ["未探测", unscannedCount, undefined],
-            ["扫描轮次", project.scans?.length || 0, undefined],
+            ["扫描轮次", project.scan_count || 0, undefined],
           ].map(([l, v, c]) => (
             <div key={l as string} className="text-center">
               <div className="text-[11px] text-[var(--fg-3)]">{l}</div>
@@ -435,7 +578,7 @@ function ProjectDetail() {
             <button className="btn" onClick={() => setShowImport(true)}>
               <Import size={13} /> 导入目标
             </button>
-            <button className="btn btn-pri" disabled={!project.targets?.length || !!running}
+            <button className="btn btn-pri" disabled={!project.target_count || !!running}
               onClick={() => setShowScan(true)}>
               <Play size={13} /> 发起扫描
             </button>
@@ -481,9 +624,9 @@ function ProjectDetail() {
             active={tab}
             onChange={setTab}
             items={[
-              { key: "targets", label: `目标 (${project.targets?.length || 0})` },
-              { key: "scans", label: `扫描记录 (${project.scans?.length || 0})` },
-              { key: "exposure", label: `暴露面 (${expRuns.length})` },
+              { key: "targets", label: `目标 (${project.target_count || 0})` },
+              { key: "scans", label: `扫描记录 (${project.scan_count || 0})` },
+              { key: "exposure", label: `暴露面 (${expTotal})` },
             ]}
           />
         </div>
@@ -522,29 +665,105 @@ function ProjectDetail() {
               </div>
               <DataTable
                 cols={shownTargetCols}
-                rows={filteredTargets}
+                rows={targetView}
+                loading={targetLoading}
                 selection={{ keys: targetSel, onChange: setTargetSel }}
                 expandable={(t) => (
                   <TargetExposure target={t} running={expRunning}
                     onScan={(tt) => { setExpTargetIds([tt.id]); setShowExposure(true); }} />
                 )}
-                pagerState={{ page: tpage, pageSize: tsize, onChange: (p, s) => { setTsize(s); setTpage(s !== tsize ? 1 : p); } }}
+                remotePager={{
+                  page: tpage,
+                  pageSize: tsize,
+                  total: targetTotal,
+                  hasPrevious: targetHistory.length > 0,
+                  hasNext: !!targetNextCursor,
+                  onPrevious: () => {
+                    const previous = targetHistory[targetHistory.length - 1] ?? null;
+                    setTargetPager({
+                      key: targetFilterKey,
+                      cursor: previous,
+                      history: targetHistory.slice(0, -1),
+                    });
+                  },
+                  onNext: () => {
+                    if (!targetNextCursor) return;
+                    setTargetPager({
+                      key: targetFilterKey,
+                      cursor: targetNextCursor,
+                      history: [...targetHistory, targetCursor],
+                    });
+                  },
+                  onPageSizeChange: setTsize,
+                }}
               />
             </>
           )}
 
           {tab === "scans" && (
-            project.scans?.length ? (
-              <DataTable cols={scanCols} rows={project.scans} pageSize={10}
-                onRow={(s) => s.status !== "running" && router.push(`/scans/?id=${s.id}`)} />
-            ) : <Empty text="还没有扫描记录" />
+            <DataTable cols={scanCols} rows={scanRows} loading={scanLoading}
+              empty={<Empty text="还没有扫描记录" />}
+              onRow={(s) => !activeStatus(s.status) && router.push(`/scans/?id=${s.id}`)}
+              remotePager={{
+                page: scanPage,
+                pageSize: scanSize,
+                total: scanTotal,
+                hasPrevious: scanHistory.length > 0,
+                hasNext: !!scanNextCursor,
+                onPrevious: () => {
+                  const previous = scanHistory[scanHistory.length - 1] ?? null;
+                  setScanPager({
+                    key: scanFilterKey,
+                    cursor: previous,
+                    history: scanHistory.slice(0, -1),
+                  });
+                },
+                onNext: () => {
+                  if (!scanNextCursor) return;
+                  setScanPager({
+                    key: scanFilterKey,
+                    cursor: scanNextCursor,
+                    history: [...scanHistory, scanCursor],
+                  });
+                },
+                onPageSizeChange: setScanSize,
+              }} />
           )}
 
           {tab === "exposure" && (
-            expRuns.length ? (
-              <DataTable cols={expCols} rows={expRuns} pageSize={10}
-                expandable={(r) => <div className="p-3"><ExposureResults runId={r.id} /></div>} />
-            ) : <Empty text="还没有测绘记录，点击右上角「暴露面测绘」" />
+            <DataTable cols={expCols} rows={expRows} loading={expLoading}
+              pageSizeOptions={[10, 20, 50]}
+              remotePager={{
+                page: expPage,
+                pageSize: expSize,
+                total: expTotal,
+                hasPrevious: expHistory.length > 0,
+                hasNext: Boolean(expNextCursor),
+                onPrevious: () => {
+                  const previous = expHistory[expHistory.length - 1] ?? null;
+                  setExpPager({
+                    key: expFilterKey,
+                    cursor: previous,
+                    history: expHistory.slice(0, -1),
+                  });
+                },
+                onNext: () => {
+                  if (!expNextCursor) return;
+                  setExpPager({
+                    key: expFilterKey,
+                    cursor: expNextCursor,
+                    history: [...expHistory, expCursor],
+                  });
+                },
+                onPageSizeChange: setExpSize,
+              }}
+              expandable={(r) => (
+                <div className="p-3">
+                  <ExposureResults runId={r.id}
+                    refreshKey={`${r.status}:${r.deep_status}`} />
+                </div>
+              )}
+              empty={<Empty text="还没有测绘记录，点击右上角「暴露面测绘」" />} />
           )}
         </div>
       </div>
@@ -552,7 +771,7 @@ function ProjectDetail() {
       {/* exposure scan modal */}
       <ExposureScanModal open={showExposure} onClose={() => setShowExposure(false)}
         project={project} targetIds={expTargetIds}
-        onStarted={() => { setTab("exposure"); loadExposure(); }} />
+        onStarted={() => { setTab("exposure"); resetExposureToFirst(); }} />
 
       {/* import */}
       <Modal open={showImport} onClose={() => setShowImport(false)} title="导入目标"
@@ -601,7 +820,7 @@ function ProjectDetail() {
             await api.updateProject(pid, editProjectForm);
             msg.ok("已保存");
             setShowEditProject(false);
-            load();
+            refresh();
           }}>保存</button>
         </>}>
         <div className="space-y-4">
@@ -628,7 +847,7 @@ function ProjectDetail() {
             await api.updateTarget(editTarget.id, editTargetUrl.trim());
             msg.ok("已保存");
             setShowEditTarget(false);
-            load();
+            refresh();
           }}>保存</button>
         </>}>
         <div>
@@ -650,7 +869,7 @@ function ProjectDetail() {
             <div className="grid gap-2">
               <Radio value="all" current={scanOpts.scope}
                 onChange={(v) => setScanOpts({ ...scanOpts, scope: v })}>
-                全部目标（{project.targets?.length || 0}）
+                全部目标（{project.target_count || 0}）
               </Radio>
               <Radio value="alive" current={scanOpts.scope}
                 onChange={(v) => setScanOpts({ ...scanOpts, scope: v })}>

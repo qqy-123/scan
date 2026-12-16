@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "@/lib/api";
 import { Chip, Modal, Spin, Tag } from "@/components/ui";
 import { DataTable, type Col } from "@/components/data-table";
@@ -18,6 +18,7 @@ const ENTRY_RE = /\/(admin|manage|console|backend|backstage|login|signin|portal|
 const API_RE = /\/api[\/_.-]|\.api\.|^api\.|\/v\d+(\/|$)/i;
 
 function tagsOf(r: any): string[] {
+  if (Array.isArray(r.tags)) return r.tags;
   const t: string[] = [];
   const h = r.hint || "";
   const u = (r.url || "").toLowerCase();
@@ -56,6 +57,7 @@ const ADMIN_URL = /(^|[\/_\-.])(admin|manager|manage|console|backend|backstage|d
 
 // 0 高危 1 中危 2 信息 3 噪声
 function sevOf(r: any): number {
+  if (Number.isInteger(r.severity)) return r.severity;
   const h = r.hint || "";
   const u = (r.url || "").toLowerCase();
   if (h.startsWith("vuln:")) return 0;
@@ -97,16 +99,8 @@ const hintColor = (h: string) =>
      point: "volcano", origin: "red", host: "volcano", entry: "purple",
      takeover: "red", critical: "red", port: "orange" }) as Record<string, string>)[String(h).split(":")[0]] || "default";
 
-function parseCodeRange(v: string): [number, number] | null {
-  v = (v || "").trim().toLowerCase();
-  if (!v) return null;
-  let m = v.match(/^(\d)xx$/);
-  if (m) return [+m[1] * 100, +m[1] * 100 + 99];
-  m = v.match(/^(\d{3})\s*-\s*(\d{3})$/);
-  if (m) return [+m[1], +m[2]];
-  if (/^\d{3}$/.test(v)) return [+v, +v];
-  return null;
-}
+const completeCodeFilter = (v: string) =>
+  /^(\d{3}|[1-5]xx|\d{3}\s*-\s*\d{3})$/i.test(v.trim()) ? v.trim() : "";
 
 const sigOf = (r: any) =>
   r.status_code != null
@@ -180,38 +174,79 @@ function buildPktHtml(url: string, response: string, fps: Fp[], activeFp: string
 
 export function ExposureResults({
   runId,
-  filter = "",
-  embedded,
+  refreshKey = "",
 }: {
-  runId?: number;
-  filter?: string;
-  /** rows supplied directly (target-level view) instead of fetching by run */
-  embedded?: any[];
+  runId: number;
+  refreshKey?: string;
 }) {
   const [results, setResults] = useState<any[]>([]);
+  const [summary, setSummary] = useState<any>({ tag_counts: {}, result_counts: {} });
+  const [filteredTotal, setFilteredTotal] = useState(0);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [kw, setKw] = useState("");
   const [codeFilter, setCodeFilter] = useState("");
   const [sevSel, setSevSel] = useState<number[]>([]);
   const [tagSel, setTagSel] = useState<string[]>([]);
   const [surfaceOnly, setSurfaceOnly] = useState(false);
+  const [pageSize, setPageSize] = useState(20);
+  const [pager, setPager] = useState<{
+    key: string;
+    cursor: string | null;
+    history: (string | null)[];
+  }>({ key: "", cursor: null, history: [] });
+  const requestId = useRef(0);
+  const deferredKw = useDeferredValue(kw.trim());
+  const codeQuery = completeCodeFilter(useDeferredValue(codeFilter));
+  const filterKey = `${runId}:${pageSize}:${surfaceOnly ? 1 : 0}:${sevSel.join(",")}:${tagSel.join(",")}:${deferredKw}:${codeQuery}`;
+  const activePager =
+    pager.key === filterKey ? pager : { key: filterKey, cursor: null, history: [] };
+  const cursor = activePager.cursor;
+  const history = activePager.history;
+  const page = history.length + 1;
 
   useEffect(() => {
-    if (embedded) { setResults(embedded); return; }
-    if (!runId) return;
-    setLoading(true);
-    api.getExposure(runId)
-      .then((d) => setResults(d.results || []))
-      .finally(() => setLoading(false));
-  }, [runId, embedded]);
+    api.exposureSummary(runId).then(setSummary).catch(() => {});
+  }, [runId, refreshKey]);
+
+  const loadPage = useCallback(async (atCursor: string | null, showLoading = false) => {
+    const currentRequest = ++requestId.current;
+    if (showLoading) setLoading(true);
+    try {
+      const data = await api.exposureResults(runId, {
+        cursor: atCursor,
+        limit: pageSize,
+        q: deferredKw,
+        code: codeQuery,
+        surface: surfaceOnly,
+        severity: sevSel,
+        tag: tagSel,
+      });
+      if (currentRequest !== requestId.current) return;
+      setResults(data.items || []);
+      setFilteredTotal(data.filtered_total || 0);
+      setNextCursor(data.next_cursor || null);
+    } catch {
+      if (currentRequest === requestId.current) {
+        setResults([]);
+        setFilteredTotal(0);
+        setNextCursor(null);
+      }
+    } finally {
+      if (currentRequest === requestId.current) setLoading(false);
+    }
+  }, [runId, pageSize, deferredKw, codeQuery, surfaceOnly, sevSel, tagSel]);
+
+  useEffect(() => {
+    loadPage(cursor, true);
+  }, [loadPage, cursor, refreshKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const tagOpts = useMemo(() => {
-    const present = new Set<string>();
-    for (const r of results) for (const t of tagsOf(r)) present.add(t);
+    const counts = summary.tag_counts || {};
     return Object.entries(TAG_LABEL)
-      .filter(([k]) => present.has(k))
+      .filter(([k]) => counts[k] > 0 || tagSel.includes(k))
       .map(([value, label]) => ({ value, label }));
-  }, [results]);
+  }, [summary, tagSel]);
 
   interface Row extends Record<string, any> {
     key: string; num: number | string; sev: number;
@@ -219,24 +254,9 @@ export function ExposureResults({
   }
 
   const flat = useMemo<Row[]>(() => {
-    const search = (kw || filter || "").trim().toLowerCase();
-    const codeRange = parseCodeRange(codeFilter);
-    const match = (r: any) => {
-      if (surfaceOnly && !r.surface) return false;
-      if (sevSel.length && !sevSel.includes(sevOf(r))) return false;
-      if (tagSel.length && !tagsOf(r).some((t) => tagSel.includes(t))) return false;
-      if (codeRange && (r.status_code == null || r.status_code < codeRange[0] || r.status_code > codeRange[1]))
-        return false;
-      if (!search) return true;
-      const hay = [r.url, r.title, r.hint, r.source, r.fingerprints, r.target_url,
-        ...tagsOf(r).map((t) => TAG_LABEL[t])].filter(Boolean).join(" ").toLowerCase();
-      return hay.includes(search);
-    };
-    const rows = results.filter(match);
-
     const probed: any[] = [];
     const intelGroups = new Map<string, any[]>();
-    for (const r of rows) {
+    for (const r of results) {
       if (sigOf(r)) { probed.push(r); continue; }
       const k = `intel|${r.url}`;
       if (!intelGroups.has(k)) intelGroups.set(k, []);
@@ -286,7 +306,7 @@ export function ExposureResults({
         out.push({ ...a, key: `a-${r.id}-${j}`, isAlike: true, sev: sevOf(a), num: `${i + 1}.${j + 1}` }));
     });
     return out;
-  }, [results, kw, filter, codeFilter, sevSel, tagSel, surfaceOnly]);
+  }, [results]);
 
   const dupTotal = useMemo(
     () => flat.reduce((s, r) => s + (r.isAlike ? 1 : 0), 0), [flat]);
@@ -430,13 +450,29 @@ export function ExposureResults({
           placeholder="搜索 URL / 标题 / 指纹 / 标签"
           value={kw} onChange={(e) => setKw(e.target.value)} />
         <span className="muted text-[12px] whitespace-nowrap">
-          {flat.filter((r) => !r.isAlike).length} 条结果
-          {dupTotal ? `（合并 ${dupTotal} 条相同）` : ""}
+          共 {filteredTotal} 条
+          {dupTotal ? ` · 本页合并 ${dupTotal} 条相同` : ""}
         </span>
       </div>
 
       <DataTable cols={cols} rows={flat} rowKey="key" loading={loading}
-        scrollY={560} pageSizeOptions={[10, 20, 30, 50]} />
+        scrollY={560} pageSizeOptions={[20, 50, 100]}
+        remotePager={{
+          page,
+          pageSize,
+          total: filteredTotal,
+          hasPrevious: history.length > 0,
+          hasNext: !!nextCursor,
+          onPrevious: () => {
+            const previous = history[history.length - 1] ?? null;
+            setPager({ key: filterKey, cursor: previous, history: history.slice(0, -1) });
+          },
+          onNext: () => {
+            if (!nextCursor) return;
+            setPager({ key: filterKey, cursor: nextCursor, history: [...history, cursor] });
+          },
+          onPageSizeChange: setPageSize,
+        }} />
 
       <Modal open={pkt.open} onClose={() => setPkt((p) => ({ ...p, open: false }))}
         title="回显数据包" width={880}>

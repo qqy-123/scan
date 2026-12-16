@@ -72,7 +72,7 @@
           </template>
           <template v-else-if="column.key === 'status'">
             <a-badge :status="{ running: 'processing', done: 'success' }[record.status] || 'error'"
-                     :text="record.status === 'running' ? `${record.done}/${record.total}` : record.status" />
+                     :text="['queued', 'running'].includes(record.status) ? `${record.done}/${record.total}` : record.status" />
           </template>
           <template v-else-if="column.key === 'found'">
             <span :style="{ color: record.found ? 'var(--red)' : 'inherit', fontWeight: record.found ? 600 : 400 }">
@@ -80,7 +80,7 @@
             </span>
           </template>
           <template v-else-if="column.key === 'deep'">
-            <a-badge v-if="record.deep_status === 'running'" status="processing"
+            <a-badge v-if="['queued', 'running'].includes(record.deep_status)" status="processing"
                      :text="`深扫中 ${record.deep_done}/${record.deep_total}`" />
             <a-tag v-else-if="record.deep_status === 'done'" color="green">已深扫</a-tag>
             <a-tag v-else-if="record.deep_status === 'failed'" color="red">深扫失败</a-tag>
@@ -89,7 +89,7 @@
           <template v-else-if="column.key === 'op'">
             <a-space :size="6" wrap>
               <a-button size="small" @click.stop="viewRun(record)">查看</a-button>
-              <a-button v-if="record.status === 'done' && record.deep_status !== 'running'"
+              <a-button v-if="record.status === 'done' && !['queued', 'running'].includes(record.deep_status)"
                         size="small" @click.stop="deepScan(record.id)">
                 {{ record.deep_status === 'done' ? '重新深扫' : '深扫' }}
               </a-button>
@@ -312,7 +312,7 @@ async function load() {
 onMounted(() => {
   load()
   timer = setInterval(() => {
-    if (runs.value.some((r) => r.status === 'running' || r.deep_status === 'running')) load()
+    if (runs.value.some((r) => ['queued', 'running'].includes(r.status) || ['queued', 'running'].includes(r.deep_status))) load()
   }, 3000)
 })
 onBeforeUnmount(() => timer && clearInterval(timer))

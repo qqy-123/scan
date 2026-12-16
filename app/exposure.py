@@ -9,6 +9,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import os
 import random
 import re
 import socket
@@ -18,9 +19,16 @@ from urllib.parse import urljoin, urlsplit
 
 import httpx
 
-from . import bypass
+from . import bypass, probe, store, traffic
 from . import fingerprint as fp
-from . import probe, store, traffic
+from .net.clients import make_control_client
+from .net.policy import TargetNotAllowed, allow_evasion, validate_target_url
+from .net.proxy_pool import first_proxy
+from .read_models.exposure_deep import (
+    DEEP_PRIORITY,
+    ENTRY_HINTS,
+    iter_candidates,
+)
 
 DICT_PATH = Path(__file__).resolve().parent.parent / "rules" / "dirs.txt"
 SUB_DICT_PATH = Path(__file__).resolve().parent.parent / "rules" / "subdomains.txt"
@@ -33,6 +41,23 @@ MAX_SUB_CT = 1500       # CT names probed per root domain (crt.name can
                         # return tens of thousands — we random-sample)
 MAX_SUB_DEAD = 300      # unresolved subdomains kept as info
 MAX_NET_HITS = 300
+EXPOSURE_BATCH_SIZE = max(
+    1,
+    min(
+        2000,
+        int(
+            os.environ.get(
+                "EXPOSURE_BATCH_SIZE",
+                os.environ.get("SCAN_BATCH_SIZE", "200"),
+            )
+        ),
+    ),
+)
+EXPOSURE_TARGET_WORKERS = max(
+    1, min(64, int(os.environ.get("EXPOSURE_TARGET_WORKERS", "8")))
+)
+DEEP_PROBE_BATCH = max(1, min(500, int(os.environ.get("DEEP_PROBE_BATCH", "100"))))
+DEEP_GROUP_WORKERS = max(1, min(32, int(os.environ.get("DEEP_GROUP_WORKERS", "8"))))
 
 # quoted URL-ish strings inside JS bundles
 JS_URL_RE = re.compile(
@@ -191,8 +216,6 @@ LOGIN_PAGE_RE = re.compile(
 ENTRY_PATH_RE = re.compile(
     r"/(admin|manage|console|backend|backstage|login|signin|portal|sso|"
     r"dashboard|phpmyadmin|wp-admin)(/|\.|\?|$)", re.I)
-ENTRY_HINTS = {"entry", "point:login", "point:admin", "admin", "auth"}
-
 # js sourcemap probe
 SOURCEMAP_RE = re.compile(r'"sources"\s*:\s*\[')
 
@@ -831,6 +854,12 @@ MAX_PORT_HOSTS = 80
 
 async def _port_probe(ip: str, host: str, port: int) -> dict | None:
     """Connect → grab banner; a few unauthenticated-service checks."""
+    if any(char in host for char in "\r\n /\\"):
+        return None
+    try:
+        await validate_target_url(f"http://{ip}:{port}/")
+    except TargetNotAllowed:
+        return None
     try:
         reader, writer = await asyncio.wait_for(
             asyncio.open_connection(ip, port), 3)
@@ -933,13 +962,14 @@ async def net_search(base_url: str, client: httpx.AsyncClient,
     if cfg.get("fofa_key") and cfg.get("fofa_email"):
         try:
             q = base64.b64encode(f'domain="{root}"'.encode()).decode()
-            r = await client.get(
-                "https://fofa.info/api/v1/search/all",
-                params={
-                    "email": cfg["fofa_email"], "key": cfg["fofa_key"],
-                    "qbase64": q, "size": 100,
-                    "fields": "host,title,ip,port,server,protocol",
-                }, timeout=20)
+            async with make_control_client() as control:
+                r = await control.get(
+                    "https://fofa.info/api/v1/search/all",
+                    params={
+                        "email": cfg["fofa_email"], "key": cfg["fofa_key"],
+                        "qbase64": q, "size": 100,
+                        "fields": "host,title,ip,port,server,protocol",
+                    })
             d = r.json()
             if not d.get("error"):
                 for row in d.get("results", [])[:MAX_NET_HITS]:
@@ -957,11 +987,11 @@ async def net_search(base_url: str, client: httpx.AsyncClient,
     if cfg.get("hunter_key"):
         try:
             q = base64.urlsafe_b64encode(f'domain="{root}"'.encode()).decode()
-            r = await client.get(
-                "https://hunter.qianxin.com/openApi/search",
-                params={"api-key": cfg["hunter_key"], "search": q,
-                        "page": 1, "page_size": 100, "is_web": 3},
-                timeout=20)
+            async with make_control_client() as control:
+                r = await control.get(
+                    "https://hunter.qianxin.com/openApi/search",
+                    params={"api-key": cfg["hunter_key"], "search": q,
+                            "page": 1, "page_size": 100, "is_web": 3})
             d = r.json()
             for it in (d.get("data") or {}).get("arr", [])[:MAX_NET_HITS]:
                 url = it.get("url") or it.get("domain") or ""
@@ -979,12 +1009,12 @@ async def net_search(base_url: str, client: httpx.AsyncClient,
     # ---- Quake (360) ----
     if cfg.get("quake_key"):
         try:
-            r = await client.post(
-                "https://quake.360.net/api/v3/search/quake",
-                headers={"X-QuakeToken": cfg["quake_key"]},
-                json={"query": f'domain:"{root}"', "start": 0, "size": 100,
-                      "latest": True},
-                timeout=20)
+            async with make_control_client() as control:
+                r = await control.post(
+                    "https://quake.360.net/api/v3/search/quake",
+                    headers={"X-QuakeToken": cfg["quake_key"]},
+                    json={"query": f'domain:"{root}"', "start": 0, "size": 100,
+                          "latest": True})
             for it in (r.json().get("data") or [])[:MAX_NET_HITS]:
                 http = it.get("http") or {}
                 h = http.get("host") or it.get("ip") or ""
@@ -1332,19 +1362,16 @@ async def dir_scan(base_url: str, client: httpx.AsyncClient,
 
 
 async def run_exposure(run_id: int):
-    """Run js/dir exposure scan over a project's alive targets."""
-    run = store.get_exposure_run(run_id)
+    """Run exposure collectors over the run's immutable target snapshot."""
+    run = await asyncio.to_thread(store.get_exposure_run, run_id)
+    if not run:
+        return
     opts = json.loads(run["options"])
-    project_id = run["project_id"]
     kinds = opts.get("kinds") or ["js", "dir"]
-    cfg = store.get_settings()
-
-    if opts.get("target_ids"):
-        targets = store.targets_by_ids(project_id, opts["target_ids"])
-    elif opts.get("scope", "alive") == "alive":
-        targets = store.alive_targets(project_id)
-    else:
-        targets = store.list_targets(project_id)
+    cfg = await asyncio.to_thread(store.get_settings)
+    await asyncio.to_thread(
+        store.set_exposure_status, run_id, "running", "initialize"
+    )
 
     client = probe.make_client()
     dir_sem = asyncio.Semaphore(4)  # dir scans in parallel across targets
@@ -1352,22 +1379,25 @@ async def run_exposure(run_id: int):
     domain_cache = {}   # root domain -> shared scan task
     seen_urls = set()   # (kind,url,hint) already saved — no dup rows
 
+    async def set_stage(name: str):
+        await asyncio.to_thread(store.set_exposure_stage, run_id, name)
+
     async def _domain_scan(url, host, root):
         out = []
         async with domain_sem:
             if "sub" in kinds:
-                store.set_exposure_stage(run_id, "子域收集")
+                await set_stage("子域收集")
                 out += await subdomain_scan(
                     url, client, max(20, cfg["concurrency"] // 2))
             if "brute" in kinds:
-                store.set_exposure_stage(run_id, "子域爆破")
+                await set_stage("子域爆破")
                 out += await subdomain_brute(
                     url, client, max(30, cfg["concurrency"]))
             if "net" in kinds:
-                store.set_exposure_stage(run_id, "网络空间搜索")
+                await set_stage("网络空间搜索")
                 out += await net_search(url, client, cfg)
             if "host" in kinds:
-                store.set_exposure_stage(run_id, "Host碰撞")
+                await set_stage("Host碰撞")
                 # host collision: probe this IP with discovered FQDNs
                 fqdns = sorted({
                     urlsplit(r["url"]).hostname
@@ -1383,7 +1413,7 @@ async def run_exposure(run_id: int):
                 if fqdns:
                     out += await host_collision(url, client, fqdns)
             if "origin" in kinds:
-                store.set_exposure_stage(run_id, "源站探测")
+                await set_stage("源站探测")
                 # fuckcdn: candidate IPs = net-engine IPs + resolved subs
                 ip_pool = set()
                 for r in out:
@@ -1401,10 +1431,10 @@ async def run_exposure(run_id: int):
                     ip_pool.update(lst)
                 out += await origin_scan(url, client, sorted(ip_pool))
             if "wayback" in kinds:
-                store.set_exposure_stage(run_id, "历史URL")
+                await set_stage("历史URL")
                 out += await wayback_scan(url, client)
             if "takeover" in kinds:
-                store.set_exposure_stage(run_id, "接管检测")
+                await set_stage("接管检测")
                 ns = {
                     urlsplit(r["url"]).hostname: r.get("status_code")
                     for r in out if r.get("kind") == "sub"
@@ -1419,7 +1449,7 @@ async def run_exposure(run_id: int):
                 if ns:
                     out += await takeover_scan(ns, client)
             if "port" in kinds:
-                store.set_exposure_stage(run_id, "端口扫描")
+                await set_stage("端口扫描")
                 hosts = {host}
                 for r in out:
                     if r.get("kind") == "sub" and r.get("status_code"):
@@ -1433,7 +1463,7 @@ async def run_exposure(run_id: int):
                             hosts.add(m.group(0))
                 out += await port_scan(sorted(hosts)[:MAX_PORT_HOSTS])
             if "dir" in kinds:
-                store.set_exposure_stage(run_id, "扩展目录爆破")
+                await set_stage("扩展目录爆破")
                 # extended directory coverage: alive subdomain roots and
                 # entry-point prefixes discovered by js/url/dir collectors
                 sub_roots, entry_dirs = [], []
@@ -1465,12 +1495,13 @@ async def run_exposure(run_id: int):
         results = []
         host = urlsplit(url).hostname
         root = _root_domain(host)
+        completed = False
         try:
             if "js" in kinds:
-                store.set_exposure_stage(run_id, "JS接口提取")
+                await set_stage("JS接口提取")
                 results += await js_scan(url, client)
             if "dir" in kinds:
-                store.set_exposure_stage(run_id, "目录爆破")
+                await set_stage("目录爆破")
                 async with dir_sem:
                     results += await dir_scan(
                         url, client, concurrency=max(10, cfg["concurrency"] // 2),
@@ -1501,26 +1532,58 @@ async def run_exposure(run_id: int):
                             "title": None, "length": None,
                             "hint": "sub:js", "surface": 0,
                         })
+            completed = True
         finally:
             for r in results:
                 k = (r.get("kind"), r.get("url"), r.get("hint"))
                 if k in seen_urls:
                     continue
                 seen_urls.add(k)
-                store.save_exposure_result(run_id, t["id"], r)
-            store.bump_exposure_done(run_id)
+                await asyncio.to_thread(
+                    store.save_exposure_result, run_id, t["id"], r
+                )
+            if completed:
+                await asyncio.to_thread(
+                    store.complete_exposure_target, run_id, t["id"]
+                )
 
     try:
-        await asyncio.gather(*(per_target(t) for t in targets))
-        store.finish_exposure(run_id)
+        after_id = 0
+        while True:
+            batch = await asyncio.to_thread(
+                store.pending_exposure_targets,
+                run_id,
+                after_id=after_id,
+                limit=EXPOSURE_BATCH_SIZE,
+            )
+            if not batch:
+                break
+            for offset in range(0, len(batch), EXPOSURE_TARGET_WORKERS):
+                chunk = batch[offset:offset + EXPOSURE_TARGET_WORKERS]
+                tasks = [asyncio.create_task(per_target(t)) for t in chunk]
+                try:
+                    await asyncio.gather(*tasks)
+                except BaseException:
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    raise
+            after_id = batch[-1]["id"]
+        await asyncio.to_thread(store.finish_exposure, run_id)
     except Exception:
-        store.fail_exposure(run_id)
+        await asyncio.to_thread(store.fail_exposure, run_id)
         raise
     finally:
         await client.aclose()
     # 自动深扫: 验证攻击面(与首页不同的真实页面)并截图+指纹
-    if opts.get("auto_deep"):
-        store.set_exposure_stage(run_id, "攻击面深扫")
+    current = await asyncio.to_thread(store.get_exposure_run, run_id)
+    if opts.get("auto_deep") and (current or {}).get("deep_status") not in {
+        "done",
+        "queued",
+        "running",
+    }:
+        await set_stage("攻击面深扫")
         try:
             await run_deep_scan(run_id, int(opts.get("deep_limit") or 120),
                                 fingerprint=opts.get("fingerprint", True))
@@ -1531,11 +1594,6 @@ async def run_exposure(run_id: int):
 # ------------------------------------------------------------------
 # Deep scan: fingerprint + screenshot every discovered in-scope URL
 # ------------------------------------------------------------------
-
-# selection priority for deep scan — confirmed surfaces and vuln points first
-DEEP_PRIORITY = {"cdn": 0, "host": 0, "vuln": 0, "sub": 1, "port": 1,
-                 "point": 2, "leak": 2, "url": 2, "dir": 3, "js": 4, "net": 5}
-
 
 def _resp_packet(resp: dict, html: str | None = None) -> str:
     """Raw-ish response packet for the 回显 viewer: status line + headers
@@ -1575,6 +1633,11 @@ async def _bypassed_result(client, url, fields, run_id, shot_sem, cfg,
     }
     signals = None
     if cfg["screenshot"]:
+        proxy = (
+            await client.pick_proxy()
+            if hasattr(client, "pick_proxy")
+            else first_proxy(cfg.get("proxy"))
+        )
         shot_name = f"exp{run_id}_{uuid.uuid4().hex[:8]}.png"
         async with shot_sem:
             cap = await traffic.capture(
@@ -1582,10 +1645,11 @@ async def _bypassed_result(client, url, fields, run_id, shot_sem, cfg,
                 fp.js_globals() if want_fp else [],
                 fp.dom_selectors() if want_fp else {},
                 headers=bp["headers"],
-                proxy=cfg.get("proxy") or None)
+                proxy=proxy)
         if cap["ok"]:
-            out["screenshot"] = shot_name
-            out["shot_sig"] = f"{r.status_code}|{_dom_sig(cap['html'])}"
+            if cap.get("screenshot", True):
+                out["screenshot"] = shot_name
+                out["shot_sig"] = f"{r.status_code}|{_dom_sig(cap['html'])}"
             signals = fp.signals_from_capture(cap, resp)
     fps = await bypass.refingerprint(client, resp, signals) if want_fp else []
     out["fingerprints"] = json.dumps(fps, ensure_ascii=False)
@@ -1597,65 +1661,70 @@ async def run_deep_scan(run_id: int, limit: int = 120,
     """Re-probe every discovered same-host URL: liveness + fingerprint +
     screenshot, exactly like the main fingerprint pipeline.
     fingerprint=None -> the exposure run's stored option."""
-    run = store.get_exposure_run(run_id)
+    run = await asyncio.to_thread(store.get_exposure_run, run_id)
     if not run:
         return
+    evasion = allow_evasion()
     want_fp = (json.loads(run.get("options") or "{}")
                .get("fingerprint", True) if fingerprint is None
                else fingerprint)
-    project_id = run["project_id"]
-    cfg = store.get_settings()
-    targets = {t["id"]: t for t in store.list_targets(project_id)}
-    rows = store.list_exposure_results(run_id)
-
-    def host_of(t):
-        u = t["url"] if "://" in t["url"] else "https://" + t["url"]
-        return urlsplit(u).hostname
+    cfg = await asyncio.to_thread(store.get_settings)
 
     # dedupe urls, keep best (lowest) priority kind; same-host scope only.
     # sort: known surfaces first, then vuln/point/leak/dir/js.
+    candidate_limit = max(limit * 4, 400)
     urls = {}
-    for r in rows:
-        u = r.get("url") or ""
-        t = targets.get(r.get("target_id"))
-        if not u.startswith("http") or not t:
-            continue
-        h = urlsplit(u).hostname or ""
-        th = host_of(t)
-        # scope: exact target host, or a same-root host for domain-expansion
-        # kinds (sub/host/net — they live under the target's own domain);
-        # anything else stays out of authorized scope
-        in_scope = h == th or r.get("kind") == "cdn" or (
-            r.get("kind") in ("sub", "host", "net", "url", "port")
-            and _root_domain(h) and _root_domain(h) == _root_domain(th))
-        if not in_scope:
-            continue
-        pri = DEEP_PRIORITY.get(r.get("kind") or "js", 9)
-        hint = r.get("hint") or ""
-        if hint in ENTRY_HINTS or ENTRY_PATH_RE.search(
-                re.sub(r"^[a-z]+://[^/]+", "", u, flags=re.I)):
-            pri = 0                         # entries always probe first
-        surf = 0 if r.get("surface") else 1   # surfaces sort first
-        prev = urls.get(u)
-        if prev is None or (surf, pri) < (prev[0], prev[1]):
-            urls[u] = (surf, pri, r["target_id"], hint)
+    stream = iter_candidates(run_id)
+    try:
+        for r in stream:
+            if len(urls) >= candidate_limit:
+                break
+            u = r.get("url") or ""
+            if not u.startswith("http"):
+                continue
+            target_url = r.get("target_url") or ""
+            target_url = (
+                target_url if "://" in target_url else "https://" + target_url
+            )
+            th = urlsplit(target_url).hostname
+            h = urlsplit(u).hostname or ""
+            kind = r.get("kind")
+            # scope: exact target host, or a same-root host for
+            # domain-expansion kinds; anything else stays out of scope.
+            in_scope = h == th or kind == "cdn" or (
+                kind in ("sub", "host", "net", "url", "port")
+                and _root_domain(h) and _root_domain(h) == _root_domain(th)
+            )
+            if not in_scope:
+                continue
+            hint = r.get("hint") or ""
+            pri = 0 if (
+                hint in ENTRY_HINTS or ENTRY_PATH_RE.search(
+                    re.sub(r"^[a-z]+://[^/]+", "", u, flags=re.I)
+                )
+            ) else DEEP_PRIORITY.get(kind or "js", 9)
+            surf = 0 if r.get("surface") else 1
+            prev = urls.get(u)
+            if prev is None or (surf, pri) < (prev[0], prev[1]):
+                urls[u] = (surf, pri, r["target_id"], hint)
+    finally:
+        stream.close()
     # HTTP probing is cheap — cover far more URLs than the capture budget;
     # `limit` then means "distinct pages to screenshot", not "rows scanned"
     ordered = sorted(
         urls.items(), key=lambda kv: (kv[1][0], kv[1][1], kv[0])
-    )[:max(limit * 4, 400)]
+    )
 
-    store.exposure_deep_start(run_id, len(ordered))
+    await asyncio.to_thread(store.exposure_deep_start, run_id, len(ordered))
 
     client = probe.make_client()
-    proxy = cfg.get("proxy") or None
     probe_sem = asyncio.Semaphore(max(5, cfg["concurrency"] // 3))
     shot_sem = asyncio.Semaphore(max(1, cfg["browser_concurrency"]))
 
     # ---- phase 1: probe every URL (cheap) ----
-    probed = []
+    probed: list[dict | None] = [None] * len(ordered)
 
-    async def phase1(url, _tid, hint=""):
+    async def phase1(index, url, hint=""):
         try:
             async with probe_sem:
                 resp = await probe.fetch(client, url)
@@ -1669,33 +1738,61 @@ async def run_deep_scan(run_id: int, limit: int = 120,
             fields = {
                 "status_code": resp["status_code"],
                 "alive": 1 if resp["alive"] else 0,
-                "surface": 0,
+                "surface": None if resp["alive"] else 0,
                 "final_url": resp["final_url"],
                 "server": resp["server"],
                 "fingerprints": None,
                 "screenshot": None,
                 "protection": None,
                 "shot_sig": None,
-                "response": None,
                 "hint": "entry" if body and LOGIN_PAGE_RE.search(body)
                         else None,
             }
-            probed.append({"url": url, "resp": resp, "fields": fields,
-                           "bh": bh, "hint": hint})
-            if not fields["alive"]:
-                store.update_exposure_deep_result(run_id, url, fields)
-                store.bump_exposure_deep(run_id)
+            db_fields = dict(fields)
+            db_fields["response"] = _resp_packet(resp)
+            await asyncio.to_thread(
+                store.update_exposure_deep_result, run_id, url, db_fields
+            )
+            if fields["alive"]:
+                meta_resp = {
+                    key: resp.get(key)
+                    for key in (
+                        "status_code",
+                        "final_url",
+                        "headers",
+                        "title",
+                        "server",
+                        "error",
+                    )
+                }
+                # Keep response bodies in the database, not thousands of
+                # per-URL candidates in memory; the representative is lazily
+                # re-fetched only when phase 2 needs its HTML.
+                meta_resp["html"] = ""
+                probed[index] = {
+                    "url": url,
+                    "resp": meta_resp,
+                    "fields": fields,
+                    "bh": bh,
+                    "hint": hint,
+                }
+            else:
+                await asyncio.to_thread(store.bump_exposure_deep, run_id)
         except Exception:
-            store.bump_exposure_deep(run_id)
+            await asyncio.to_thread(store.bump_exposure_deep, run_id)
 
-    await asyncio.gather(*(phase1(u, t, h)
-                           for u, (_s, _p, t, h) in ordered))
+    for offset in range(0, len(ordered), DEEP_PROBE_BATCH):
+        chunk = ordered[offset:offset + DEEP_PROBE_BATCH]
+        await asyncio.gather(*(
+            phase1(offset + index, url, hint)
+            for index, (url, (_surf, _pri, _tid, hint)) in enumerate(chunk)
+        ))
 
     # ---- phase 2: a "surface" is a page not seen before — one per
     # distinct body. identical bodies share ONE capture + fingerprint ----
     groups = {}
     for p in probed:
-        if p["fields"]["alive"]:
+        if p and p["fields"]["alive"]:
             groups.setdefault(p["bh"], []).append(p)
     ordered_groups = list(groups.values())  # keeps priority order
 
@@ -1717,7 +1814,7 @@ async def run_deep_scan(run_id: int, limit: int = 120,
         # real page comes through it counts as an entry point
         rep_attempted = False
         rep_bypass = None
-        if (resp0.get("status_code") or 0) in (401, 403) and is_entry \
+        if evasion and (resp0.get("status_code") or 0) in (401, 403) and is_entry \
                 and bypass_budget["n"] > 0:
             rep_attempted = True
             bypass_budget["n"] -= 1
@@ -1734,6 +1831,11 @@ async def run_deep_scan(run_id: int, limit: int = 120,
         if take_shot and idx >= limit:
             extra_entry_shots["n"] += 1
         if take_shot and cfg["screenshot"]:
+            proxy = resp0.get("proxy")
+            if not proxy and hasattr(client, "pick_proxy"):
+                proxy = await client.pick_proxy()
+            if not proxy:
+                proxy = first_proxy(cfg.get("proxy"))
             shot_name = f"exp{run_id}_{uuid.uuid4().hex[:8]}.png"
             try:
                 async with shot_sem:
@@ -1742,7 +1844,8 @@ async def run_deep_scan(run_id: int, limit: int = 120,
                         fp.js_globals() if want_fp else [],
                         fp.dom_selectors() if want_fp else {}, proxy=proxy)
                 if cap["ok"]:
-                    shared["screenshot"] = shot_name
+                    if cap.get("screenshot", True):
+                        shared["screenshot"] = shot_name
                     shared["html"] = cap["html"]
                     shared["shot_sig"] = (
                         f"{resp0['status_code']}|{_dom_sig(cap['html'])}")
@@ -1754,6 +1857,24 @@ async def run_deep_scan(run_id: int, limit: int = 120,
                 print(f"[deep] capture error {resp0['final_url']}: {e}")
         if want_fp:
             if signals is None:
+                if not (shared["html"] or resp0.get("html")):
+                    try:
+                        fetched = await probe.fetch(client, p0["url"], retry=False)
+                        if fetched.get("alive"):
+                            resp0 = {
+                                **resp0,
+                                "html": fetched.get("html") or "",
+                                "headers": fetched.get("headers")
+                                or resp0.get("headers") or {},
+                                "status_code": fetched.get(
+                                    "status_code", resp0.get("status_code")
+                                ),
+                                "final_url": fetched.get("final_url")
+                                or resp0.get("final_url"),
+                            }
+                            p0["resp"] = resp0
+                    except Exception:
+                        pass
                 fav = await probe.fetch_favicon_hash(
                     client, resp0["final_url"], resp0.get("html", ""))
                 signals = fp.signals_from_response(resp0, fav)
@@ -1767,7 +1888,7 @@ async def run_deep_scan(run_id: int, limit: int = 120,
                 home_resp = {
                     "status": resp0["status_code"],
                     "headers": resp0["headers"],
-                    "body": shared["html"] or resp0["html"],
+                    "body": shared["html"] or resp0.get("html") or "",
                 }
                 for rule, pth in home:
                     h = fp.evaluate_probe(rule, pth, home_resp)
@@ -1801,24 +1922,26 @@ async def run_deep_scan(run_id: int, limit: int = 120,
 
         async def fin(p):
             fields = dict(p["fields"])
+            response = None
+            if p is p0 and shared["html"] is not None:
+                response = _resp_packet(p["resp"], shared["html"])
             fields.update({
                 "surface": 1 if p is p0 else 0,
                 "screenshot": shared["screenshot"],
                 "shot_sig": shared["shot_sig"],
                 "fingerprints": fps_json,
                 "protection": prot_str,
-                "response": _resp_packet(
-                    p["resp"], shared["html"] if p is p0 else None),
+                "response": response,
             })
             blocked = (p["fields"].get("status_code") or 0) in (401, 403)
             if p is p0 and rep_bypass:
                 fields.update(rep_bypass)
-            elif prot and not (p is p0 and rep_attempted):
+            elif evasion and prot and not (p is p0 and rep_attempted):
                 async with bypass_sem:
                     fields.update(await _bypassed_result(
                         client, p["url"], fields, run_id, shot_sem, cfg,
                         want_fp))
-            elif (blocked and p is not p0 and bypass_budget["n"] > 0
+            elif (evasion and blocked and p is not p0 and bypass_budget["n"] > 0
                   and (p.get("hint") in ENTRY_HINTS
                        or ENTRY_PATH_RE.search(re.sub(
                            r"^[a-z]+://[^/]+", "", p["url"], flags=re.I)))):
@@ -1834,19 +1957,39 @@ async def run_deep_scan(run_id: int, limit: int = 120,
                 if fields.get("hint") in (None, "other"):
                     fields["hint"] = "entry"
             try:
-                store.update_exposure_deep_result(run_id, p["url"], fields)
+                await asyncio.to_thread(
+                    store.update_exposure_deep_result, run_id, p["url"], fields
+                )
             except Exception as e:
                 print(f"[deep] update failed {p['url']}: {e}")
-            store.bump_exposure_deep(run_id)
+            await asyncio.to_thread(store.bump_exposure_deep, run_id)
 
-        await asyncio.gather(*(fin(p) for p in members))
+        for p in members:
+            await fin(p)
 
     try:
-        await asyncio.gather(*(
-            run_group(i, ms) for i, ms in enumerate(ordered_groups)))
-        store.finish_exposure_deep(run_id)
+        for offset in range(0, len(ordered_groups), DEEP_GROUP_WORKERS):
+            chunk = ordered_groups[offset:offset + DEEP_GROUP_WORKERS]
+            tasks = [
+                asyncio.create_task(run_group(offset + index, members))
+                for index, members in enumerate(chunk)
+            ]
+            try:
+                await asyncio.gather(*tasks)
+            except BaseException:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
+        await asyncio.to_thread(store.finish_exposure_deep, run_id)
+    except asyncio.CancelledError:
+        await asyncio.shield(
+            asyncio.to_thread(store.fail_exposure_deep, run_id)
+        )
+        raise
     except Exception:
-        store.fail_exposure_deep(run_id)
+        await asyncio.to_thread(store.fail_exposure_deep, run_id)
         raise
     finally:
         await client.aclose()

@@ -1,37 +1,44 @@
 import asyncio
 import json
+import os
 import uuid
 from urllib.parse import urlsplit
 
-from . import bypass
+from . import bypass, probe, store, traffic
 from . import fingerprint as fp
-from . import probe, store, traffic
+from .net.policy import allow_evasion
+from .net.proxy_pool import first_proxy
 
 PROBE_CONCURRENCY = 50
 BROWSER_CONCURRENCY = 4
+SCAN_BATCH_SIZE = max(1, min(2000, int(os.environ.get("SCAN_BATCH_SIZE", "200"))))
+ENRICH_WORKERS = max(1, min(64, int(os.environ.get("SCAN_ENRICH_WORKERS", "8"))))
+DEEP_PROBE_CONCURRENCY = max(
+    1,
+    min(16, int(os.environ.get("SCAN_PROBE_PATH_CONCURRENCY", "4"))),
+)
 
 
 async def run_scan(scan_id: int):
     """probe liveness -> browser traffic capture (+screenshot) -> fingerprint
     (passive signals + packet URLs + active probe) -> protection check."""
     scan = store.get_scan(scan_id)
+    if not scan:
+        return
     opts = json.loads(scan["options"])
-    project_id = scan["project_id"]
-
-    if opts.get("scope") == "alive":
-        targets = store.alive_targets(project_id)
-    else:
-        targets = store.list_targets(project_id)
+    store.start_scan(scan_id)
 
     cfg = store.get_settings()
-    probe_sem = asyncio.Semaphore(
-        opts.get("concurrency") or cfg["concurrency"] or PROBE_CONCURRENCY
-    )
+    concurrency = opts.get("concurrency") or cfg["concurrency"] or PROBE_CONCURRENCY
+    probe_sem = asyncio.Semaphore(concurrency)
     shot_sem = asyncio.Semaphore(
         cfg["browser_concurrency"] or BROWSER_CONCURRENCY
     )
     client = probe.make_client()
-    alive_count = 0
+    enrich_queue: asyncio.Queue[tuple[dict, dict] | None] = asyncio.Queue(
+        maxsize=max(ENRICH_WORKERS, min(SCAN_BATCH_SIZE, concurrency * 2))
+    )
+    enrich_error: Exception | None = None
 
     async def probe_only(target):
         """Phase 1: pure liveness probe — cheap IO-bound connects get the
@@ -40,35 +47,79 @@ async def run_scan(scan_id: int):
         async with probe_sem:
             resp = await probe.fetch(client, target["url"])
         if not resp["alive"]:
-            store.save_result(_base_result(scan_id, target, resp))
-            store.bump_done(scan_id)
+            await asyncio.to_thread(
+                store.save_result, _base_result(scan_id, target, resp)
+            )
             return None
         return target, resp
 
     async def enrich(survivor):
         """Phase 2: capture + fingerprint for a confirmed-alive target."""
-        nonlocal alive_count
         target, resp = survivor
-        alive_count += 1
         await _finish_alive(scan, opts, cfg, client, shot_sem, probe_sem,
                             target, resp)
 
+    async def enrich_worker():
+        nonlocal enrich_error
+        while True:
+            survivor = await enrich_queue.get()
+            if survivor is None:
+                enrich_queue.task_done()
+                return
+            try:
+                if enrich_error is None:
+                    await enrich(survivor)
+            except Exception as exc:
+                if enrich_error is None:
+                    enrich_error = exc
+            finally:
+                enrich_queue.task_done()
+
+    enrich_tasks = [
+        asyncio.create_task(enrich_worker(), name=f"scan-enrich-{index}")
+        for index in range(ENRICH_WORKERS)
+    ]
     try:
-        survivors = await asyncio.gather(
-            *(probe_only(t) for t in targets))
-        await asyncio.gather(*(enrich(s) for s in survivors if s))
+        after_id = 0
+        while True:
+            batch = await asyncio.to_thread(
+                store.pending_scan_targets,
+                scan_id,
+                after_id=after_id,
+                limit=SCAN_BATCH_SIZE,
+            )
+            if not batch:
+                break
+            after_id = batch[-1]["id"]
+            survivors = await asyncio.gather(
+                *(probe_only(target) for target in batch)
+            )
+            for survivor in survivors:
+                if survivor is not None:
+                    await enrich_queue.put(survivor)
+            if enrich_error is not None:
+                raise enrich_error
+        for _ in enrich_tasks:
+            await enrich_queue.put(None)
+        await asyncio.gather(*enrich_tasks)
+        if enrich_error is not None:
+            raise enrich_error
 
         # confirmation pass: a wave of DNS/connect flakes shouldn't condemn
         # live assets — re-probe every dead row once at lower concurrency and
         # revive survivors in place (result stays the latest row per target)
-        tmap = {t["id"]: t for t in targets}
-        alive_count += await _reverify_dead(scan, opts, cfg, tmap)
+        await _reverify_dead(scan, opts, cfg)
 
-        store.finish_scan(scan_id, alive_count)
+        alive_count = await asyncio.to_thread(store.count_alive, scan_id)
+        await asyncio.to_thread(store.finish_scan, scan_id, alive_count)
     except Exception:
-        store.fail_scan(scan_id)
+        await asyncio.to_thread(store.fail_scan, scan_id)
         raise
     finally:
+        for task in enrich_tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*enrich_tasks, return_exceptions=True)
         await client.aclose()
 
 
@@ -103,6 +154,9 @@ async def _finish_alive(scan, opts, cfg, client, shot_sem, probe_sem,
     signals = None
     shot_name = None
     cap = None
+    capture_proxy = resp.get("proxy") or first_proxy(cfg.get("proxy"))
+    if not capture_proxy and hasattr(client, "pick_proxy"):
+        capture_proxy = await client.pick_proxy()
 
     # browser pass: traffic + rendered signals + screenshot.
     # capture is retried once — navigation races are the common
@@ -117,12 +171,21 @@ async def _finish_alive(scan, opts, cfg, client, shot_sem, probe_sem,
                     traffic.SHOT_DIR / shot_name,
                     js_g,
                     dom_s,
-                    proxy=cfg.get("proxy") or None,
+                    proxy=capture_proxy,
                 )
             if cap["ok"]:
                 break
+            if hasattr(client, "pick_proxy"):
+                alternate = await client.pick_proxy(
+                    exclude={capture_proxy} if capture_proxy else None
+                )
+                if alternate:
+                    capture_proxy = alternate
         if cap["ok"]:
-            result["screenshot"] = shot_name
+            if cap.get("screenshot", True):
+                result["screenshot"] = shot_name
+            else:
+                shot_name = None
             signals = fp.signals_from_capture(cap, resp)
             if cap.get("title"):
                 result["title"] = cap["title"]
@@ -158,30 +221,8 @@ async def _finish_alive(scan, opts, cfg, client, shot_sem, probe_sem,
                     hits.append(h)
             baseline = (await probe.probe_baseline(
                 client, base, probe_sem)) if deep else None
-            for path, rules in deep:
-                if any(r.get("probe_root") for r in rules):
-                    u = urlsplit(base)
-                    root = f"{u.scheme}://{u.netloc}"
-                else:
-                    root = base.rstrip("/")
-                probe_url = root + "/" + path.lstrip("/")
-                try:
-                    r = await client.get(probe_url)
-                    if r.status_code >= 400 or \
-                            probe.probe_is_fallback(path, r) or \
-                            (baseline is not None and
-                             probe.probe_matches_baseline(
-                                 r.text[:300_000], path, baseline)):
-                        continue  # 404/soft-404/catch-all echoes would false-positive
-                    presp = {"status": r.status_code,
-                             "headers": dict(r.headers),
-                             "body": r.text[:300_000]}
-                    for rule in rules:
-                        h = fp.evaluate_probe(rule, path, presp)
-                        if h:
-                            hits.append(h)
-                except Exception:
-                    continue
+            hits.extend(await _probe_deep_paths(
+                client, base, deep, baseline, probe_sem))
 
         fps = fp.postprocess(hits)
         result["fingerprints"] = fps
@@ -189,7 +230,7 @@ async def _finish_alive(scan, opts, cfg, client, shot_sem, probe_sem,
         result["protection"] = ",".join(prot) if prot else None
 
         # front protection detected? try alternate routes to the real service
-        if prot:
+        if prot and allow_evasion():
             bp = await bypass.find_bypass(client, resp["final_url"],
                                           resp.get("html", ""))
             if bp:
@@ -203,21 +244,61 @@ async def _finish_alive(scan, opts, cfg, client, shot_sem, probe_sem,
                             bp["url"], traffic.SHOT_DIR / shot_name,
                             js_g, dom_s,
                             headers=bp["headers"],
-                            proxy=cfg.get("proxy") or None)
+                            proxy=capture_proxy)
                     if cap["ok"]:
-                        result["screenshot"] = shot_name
+                        if cap.get("screenshot", True):
+                            result["screenshot"] = shot_name
                         bsignals = fp.signals_from_capture(cap, bresp)
                 bfps = await bypass.refingerprint(client, bresp, bsignals)
                 if bfps:
                     result["fingerprints"] = bfps
     if row_id:
-        store.update_result(row_id, result)
+        await asyncio.to_thread(store.update_result, row_id, result)
     else:
-        store.save_result(result)
-        store.bump_done(scan_id)
+        await asyncio.to_thread(store.save_result, result)
 
 
-async def _reverify_dead(scan, opts, cfg, tmap) -> int:
+async def _probe_deep_paths(client, base: str, deep: list,
+                            baseline: str | None, probe_sem) -> list[dict]:
+    """Fetch deep-probe paths with a per-target concurrency bound."""
+    path_sem = asyncio.Semaphore(DEEP_PROBE_CONCURRENCY)
+
+    async def probe_one(path: str, rules: list) -> list[dict]:
+        async with path_sem:
+            if any(r.get("probe_root") for r in rules):
+                u = urlsplit(base)
+                root = f"{u.scheme}://{u.netloc}"
+            else:
+                root = base.rstrip("/")
+            probe_url = root + "/" + path.lstrip("/")
+            try:
+                async with probe_sem:
+                    r = await client.get(probe_url)
+                if r.status_code >= 400 or \
+                        probe.probe_is_fallback(path, r) or \
+                        (baseline is not None and
+                         probe.probe_matches_baseline(
+                             r.text[:300_000], path, baseline)):
+                    return []
+                presp = {"status": r.status_code,
+                         "headers": dict(r.headers),
+                         "body": r.text[:300_000]}
+                out = []
+                for rule in rules:
+                    hit = fp.evaluate_probe(rule, path, presp)
+                    if hit:
+                        out.append(hit)
+                return out
+            except Exception:
+                return []
+
+    groups = await asyncio.gather(
+        *(probe_one(path, rules) for path, rules in deep)
+    )
+    return [hit for group in groups for hit in group]
+
+
+async def _reverify_dead(scan, opts, cfg) -> int:
     """Re-probe this scan's dead rows; revive survivors through the full
     post-alive pipeline in place. Returns the number revived — used both
     by run_scan's confirmation pass and the manual reverify endpoint.
@@ -238,24 +319,25 @@ async def _reverify_dead(scan, opts, cfg, tmap) -> int:
     async def confirm(row):
         """Re-probe only — no browser work inside, so revive captures
         can't starve the remaining dead-target checks."""
-        t = tmap.get(row["target_id"])
-        if not t:
-            return None
         async with sem:
             resp = await probe.fetch(client, row["url"], retry=False)
-        return (row, t, resp)
+        return (row, resp)
 
     async def revive(s):
-        nonlocal revived
-        row, t, resp = s
-        revived += 1
+        row, resp = s
+        t = {"id": row["target_id"], "url": row["url"]}
         await _finish_alive(scan, opts, cfg, client, shot_sem, sem,
                             t, resp, row_id=row["id"])
 
     try:
         for rnd in range(3):
-            dead = store.dead_results(scan["id"])
-            if not dead:
+            first = await asyncio.to_thread(
+                store.dead_results_page,
+                scan["id"],
+                after_id=0,
+                limit=1,
+            )
+            if not first:
                 break
             # uplink sanity gate: if the scanner itself can't reach the net
             # the whole wave would re-condemn live targets — bail instead
@@ -263,18 +345,38 @@ async def _reverify_dead(scan, opts, cfg, tmap) -> int:
                 await asyncio.sleep(20)
                 if not await probe.canary_ok(client):
                     break
-            res = [x for x in
-                   await asyncio.gather(*(confirm(r) for r in dead)) if x]
-            hits = [x for x in res if x[2]["alive"]]
+            after_id = 0
+            checked = 0
+            timeoutish_count = 0
+            round_revived = 0
+            while True:
+                dead = await asyncio.to_thread(
+                    store.dead_results_page,
+                    scan["id"],
+                    after_id=after_id,
+                    limit=SCAN_BATCH_SIZE,
+                )
+                if not dead:
+                    break
+                after_id = dead[-1]["id"]
+                res = await asyncio.gather(*(confirm(row) for row in dead))
+                checked += len(res)
+                hits = []
+                for row, resp in res:
+                    if resp["alive"]:
+                        hits.append((row, resp))
+                    elif "Timeout" in (resp["error"] or ""):
+                        timeoutish_count += 1
+                if hits:
+                    await asyncio.gather(*(revive(hit) for hit in hits))
+                    round_revived += len(hits)
+            revived += round_revived
             # a wave that is mostly timeouts looks like congestion, not
             # death — refused/DNS-fail waves are genuinely dead
-            timeoutish = sum(
-                1 for x in res
-                if not x[2]["alive"] and "Timeout" in (x[2]["error"] or "")
-            ) > len(res) * 0.5
-            if hits:
-                await asyncio.gather(*(revive(s) for s in hits))
-                await asyncio.sleep(15)  # let flapped-down hosts recover
+            timeoutish = checked and timeoutish_count > checked * 0.5
+            if round_revived:
+                if rnd < 2:
+                    await asyncio.sleep(15)  # let flapped-down hosts recover
             elif timeoutish and rnd == 0:
                 await asyncio.sleep(15)  # one mulligan for a congested wave
             else:
@@ -291,13 +393,11 @@ async def reverify_scan(scan_id: int):
     scan = store.get_scan(scan_id)
     if not scan or scan["status"] == "running":
         return
-    targets = store.list_targets(scan["project_id"])
     store.set_scan_status(scan_id, "running", "reverify")
     try:
-        await _reverify_dead(
-            scan, json.loads(scan["options"]), store.get_settings(),
-            {t["id"]: t for t in targets})
-        store.finish_scan(scan_id, store.count_alive(scan_id))
+        await _reverify_dead(scan, json.loads(scan["options"]), store.get_settings())
+        alive = await asyncio.to_thread(store.count_alive, scan_id)
+        await asyncio.to_thread(store.finish_scan, scan_id, alive)
     except Exception:
-        store.fail_scan(scan_id)
+        await asyncio.to_thread(store.fail_scan, scan_id)
         raise

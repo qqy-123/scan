@@ -88,6 +88,7 @@ import { ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Modal } from 'ant-design-vue'
 import zhCN from 'ant-design-vue/es/locale/zh_CN'
+import api from './api'
 import {
   AimOutlined,
   DashboardOutlined,
@@ -125,9 +126,12 @@ const navMain = [
 const isActive = (p) =>
   p === '/' ? route.path === '/' : route.path.startsWith(p)
 
-const logout = () => {
-  localStorage.removeItem('scan_token')
-  router.push('/login')
+const logout = async () => {
+  try {
+    await api.logout()
+  } finally {
+    router.push('/login')
+  }
 }
 
 const showAbout = () =>

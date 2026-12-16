@@ -25,19 +25,12 @@ function ResultDetail() {
   const sp = useSearchParams();
   const rid = Number(sp.get("id"));
   const [result, setResult] = useState<any>(null);
-  const [siblings, setSiblings] = useState<number[]>([]);
-
-  const idx = siblings.indexOf(rid);
-  const prevId = idx > 0 ? siblings[idx - 1] : null;
-  const nextId = idx >= 0 && idx < siblings.length - 1 ? siblings[idx + 1] : null;
+  const prevId = result?.prev_id || null;
+  const nextId = result?.next_id || null;
 
   const load = useCallback(async () => {
     const r = await api.getResult(rid);
     setResult(r);
-    if (r?.scan_id) {
-      const scan = await api.getScan(r.scan_id);
-      setSiblings((scan.results || []).map((x: any) => x.id).sort((a: number, b: number) => a - b));
-    }
   }, [rid]);
 
   useEffect(() => { load(); }, [load]);
@@ -86,17 +79,14 @@ function ResultDetail() {
           )}
           <span className="text-[var(--fg-2)]">结果详情</span>
         </span>
-        {idx >= 0 && (
-          <div className="ml-auto flex items-center gap-1.5">
-            <button className="btn btn-sm" disabled={!prevId} onClick={() => goto(prevId)}>
-              <ChevronLeft size={13} /> 上一条
-            </button>
-            <span className="text-[12px] muted">{idx + 1}/{siblings.length}</span>
-            <button className="btn btn-sm" disabled={!nextId} onClick={() => goto(nextId)}>
-              下一条 <ChevronRight size={13} />
-            </button>
-          </div>
-        )}
+        <div className="ml-auto flex items-center gap-1.5">
+          <button className="btn btn-sm" disabled={!prevId} onClick={() => goto(prevId)}>
+            <ChevronLeft size={13} /> 上一条
+          </button>
+          <button className="btn btn-sm" disabled={!nextId} onClick={() => goto(nextId)}>
+            下一条 <ChevronRight size={13} />
+          </button>
+        </div>
       </div>
 
       {result.protection && (

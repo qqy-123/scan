@@ -70,7 +70,7 @@
                 <div class="feed-title">{{ s.project_name }}</div>
                 <div class="feed-desc">
                   轮次 #{{ s.id }} ·
-                  {{ s.status === 'running' ? `进行中 ${s.done}/${s.total}` : `存活 ${s.alive}/${s.total}` }}
+                  {{ ['queued', 'running'].includes(s.status) ? `${s.status === 'queued' ? '排队中' : '进行中'} ${s.done}/${s.total}` : `存活 ${s.alive}/${s.total}` }}
                 </div>
               </div>
               <div class="feed-time">{{ ago(s.started_at) }}</div>

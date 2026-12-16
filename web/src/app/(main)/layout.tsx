@@ -12,6 +12,7 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { cn } from "@/lib/cn";
+import { api } from "@/lib/api";
 
 const NAV = [
   { href: "/dashboard/", label: "仪表盘", icon: LayoutDashboard },
@@ -27,11 +28,17 @@ export default function MainLayout({ children }: { children: React.ReactNode }) 
   const [ok, setOk] = useState(false);
 
   useEffect(() => {
-    if (!localStorage.getItem("scan_token")) {
-      router.replace("/login/?next=" + encodeURIComponent(pathname));
-    } else {
-      setOk(true);
-    }
+    let active = true;
+    api.session()
+      .then(() => {
+        if (active) setOk(true);
+      })
+      .catch(() => {
+        if (active) router.replace("/login/?next=" + encodeURIComponent(pathname));
+      });
+    return () => {
+      active = false;
+    };
   }, [router, pathname]);
 
   if (!ok) return null;
@@ -71,9 +78,12 @@ export default function MainLayout({ children }: { children: React.ReactNode }) 
         <div className="p-2 border-t border-[var(--border)]">
           <button
             className="flex items-center gap-2.5 px-3 py-2 rounded-md text-[13px] text-[var(--fg-3)] hover:text-[var(--fg)] hover:bg-[var(--panel)] w-full"
-            onClick={() => {
-              localStorage.removeItem("scan_token");
-              router.push("/login/");
+            onClick={async () => {
+              try {
+                await api.logout();
+              } finally {
+                router.push("/login/");
+              }
             }}
           >
             <LogOut size={15} /> 退出登录

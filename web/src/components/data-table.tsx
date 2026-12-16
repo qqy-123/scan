@@ -80,6 +80,7 @@ export function DataTable<T extends Record<string, any>>({
   empty,
   scrollY,
   pagerState,
+  remotePager,
 }: {
   cols: Col<T>[];
   rows: T[];
@@ -97,17 +98,32 @@ export function DataTable<T extends Record<string, any>>({
   scrollY?: number;
   /** external pagination control: when provided, paging state is owned by caller */
   pagerState?: { page: number; pageSize: number; onChange: (p: number, s: number) => void };
+  /** server-side rows: render exactly this page and navigate with cursor callbacks */
+  remotePager?: {
+    page: number;
+    pageSize: number;
+    total: number;
+    hasPrevious: boolean;
+    hasNext: boolean;
+    onPrevious: () => void;
+    onNext: () => void;
+    onPageSizeChange: (size: number) => void;
+  };
 }) {
   const [page, setPage] = useState(1);
   const [ps, setPs] = useState(pageSize);
   const [expanded, setExpanded] = useState<Set<string | number>>(new Set());
   const keyOf = (r: T) => (typeof rowKey === "function" ? rowKey(r) : r[rowKey]);
 
-  const cur = pagerState
+  const cur = remotePager
+    ? { page: remotePager.page, ps: remotePager.pageSize }
+    : pagerState
     ? { page: pagerState.page, ps: pagerState.pageSize }
     : { page, ps };
-  const total = rows.length;
-  const slice = rows.slice((cur.page - 1) * cur.ps, cur.page * cur.ps);
+  const total = remotePager?.total ?? rows.length;
+  const slice = remotePager
+    ? rows
+    : rows.slice((cur.page - 1) * cur.ps, cur.page * cur.ps);
   const setPager = (p: number, s: number) => {
     if (pagerState) pagerState.onChange(p, s);
     else {
@@ -214,7 +230,23 @@ export function DataTable<T extends Record<string, any>>({
         </table>
       </div>
       <div className="flex justify-end pt-3">
-        <Pager page={cur.page} pageSize={cur.ps} total={total} onChange={setPager} sizes={pageSizeOptions} />
+        {remotePager ? (
+          <div className="flex items-center gap-1.5 text-[12px]">
+            <span className="muted mr-1">共 {remotePager.total} 条</span>
+            <button className="btn btn-sm" disabled={!remotePager.hasPrevious}
+              onClick={remotePager.onPrevious}>上一页</button>
+            <span className="px-1.5">第 {remotePager.page} 页</span>
+            <button className="btn btn-sm" disabled={!remotePager.hasNext}
+              onClick={remotePager.onNext}>下一页</button>
+            <select className="ipt !py-1 !w-auto ml-1" value={remotePager.pageSize}
+              onChange={(e) => remotePager.onPageSizeChange(Number(e.target.value))}>
+              {(pageSizeOptions ?? [20, 50, 100]).map((n) =>
+                <option key={n} value={n}>{n} 条</option>)}
+            </select>
+          </div>
+        ) : (
+          <Pager page={cur.page} pageSize={cur.ps} total={total} onChange={setPager} sizes={pageSizeOptions} />
+        )}
       </div>
     </div>
   );

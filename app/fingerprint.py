@@ -10,6 +10,7 @@ A technology is confirmed when summed confidence of matched patterns >= 100,
 
 import json
 import re
+import threading
 from pathlib import Path
 
 # `regex` module (drop-in superset) gives per-search timeouts — upstream
@@ -232,6 +233,31 @@ def _key_re(k: str) -> re.Pattern:
 
 
 _cache = None
+_cache_signature = None
+_cache_lock = threading.RLock()
+
+
+def _rule_files():
+    files = sorted(
+        (
+            path
+            for path in RULES_DIR.glob("*.json")
+            if path.is_file() and not path.name.startswith(".")
+        ),
+        key=lambda path: (path.name == "custom.json", path.name),
+    )
+    entries = []
+    for path in files:
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            continue
+        entries.append((path, stat.st_mtime_ns, stat.st_size))
+    return entries
+
+
+def _rule_signature(entries) -> tuple:
+    return tuple((str(path), mtime, size) for path, mtime, size in entries)
 
 
 def _merge_rules(base: dict, new: dict):
@@ -279,14 +305,19 @@ def load_rules() -> list:
     """Load all rules. custom.json is applied LAST so user-saved rules
     override built-ins by name; entries with _disabled are skipped.
     Same-name rules across built-in files are UNION-merged."""
-    global _cache
-    if _cache is None:
-        files = sorted(
-            RULES_DIR.glob("*.json"), key=lambda f: f.name == "custom.json"
-        )
+    global _cache, _cache_signature
+    entries = _rule_files()
+    signature = _rule_signature(entries)
+    if _cache is not None and signature == _cache_signature:
+        return _cache
+    with _cache_lock:
+        entries = _rule_files()
+        signature = _rule_signature(entries)
+        if _cache is not None and signature == _cache_signature:
+            return _cache
         by_name = {}
         order = []
-        for f in files:
+        for f, _mtime, _size in entries:
             for raw in json.loads(f.read_text(encoding="utf-8")):
                 name = raw.get("name")
                 if not name:
@@ -303,13 +334,16 @@ def load_rules() -> list:
                 else:
                     _merge_rules(by_name[name], compile_rule(raw))
         _cache = [by_name[n] for n in order if n in by_name]
+        _cache_signature = signature
     return _cache
 
 
 def reload():
     """Drop the compiled-rule cache so new/edited rule files take effect."""
-    global _cache
-    _cache = None
+    global _cache, _cache_signature
+    with _cache_lock:
+        _cache = None
+        _cache_signature = None
 
 
 def raw_of(rule: dict) -> dict:

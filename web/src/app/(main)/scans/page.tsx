@@ -1,51 +1,92 @@
 "use client";
-import { Suspense, useEffect, useMemo, useState } from "react";
+import { Suspense, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { ArrowLeft } from "lucide-react";
 import { api } from "@/lib/api";
 import { fmtTime, setIfChanged } from "@/lib/fmt";
+import { usePolling } from "@/lib/use-polling";
 import { FpTags } from "@/components/fp-tags";
 import { Checkbox, Empty, Tag } from "@/components/ui";
 import { ColSettings, DataTable, useColPrefs, type Col } from "@/components/data-table";
-
-function parseCodeRange(v: string): { lo: number; hi: number } | null {
-  const s = (v || "").trim();
-  if (!s) return null;
-  if (/^\d{3}$/.test(s)) return { lo: +s, hi: +s };
-  const m = s.match(/^(\d)(xx|\d{2})$/);
-  if (m) { const lo = +m[1] * 100; return { lo, hi: lo + 99 }; }
-  const r = s.match(/^(\d{3})\s*-\s*(\d{3})$/);
-  if (r) return { lo: +r[1], hi: +r[2] };
-  return null;
-}
 
 function ScanResults() {
   const router = useRouter();
   const sp = useSearchParams();
   const sid = Number(sp.get("id"));
   const [scan, setScan] = useState<any>(null);
-  const [page, setPage] = useState(Math.max(1, Number(sp.get("page")) || 1));
   const [size, setSize] = useState(Number(sp.get("size")) || 20);
   const [onlyAlive, setOnlyAlive] = useState(sp.get("alive") === "1");
   const [scanKw, setScanKw] = useState(sp.get("kw") || "");
   const [resCodeFilter, setResCodeFilter] = useState(sp.get("code") || "");
   const [reverifying, setReverifying] = useState(false);
+  const [results, setResults] = useState<any[]>([]);
+  const [resultTotal, setResultTotal] = useState(0);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [pager, setPager] = useState<{
+    key: string;
+    cursor: string | null;
+    history: (string | null)[];
+  }>({ key: "", cursor: null, history: [] });
+  const [resultsLoading, setResultsLoading] = useState(true);
+  const resultRequest = useRef(0);
+  const wasRunning = useRef(false);
+  const deferredKw = useDeferredValue(scanKw.trim());
+  const deferredCodeRaw = useDeferredValue(resCodeFilter.trim());
+  const codeQuery = /^(\d{3}|[1-5]xx|\d{3}\s*-\s*\d{3})$/i.test(deferredCodeRaw)
+    ? deferredCodeRaw
+    : "";
+  const filterKey = `${sid}:${size}:${onlyAlive ? 1 : 0}:${deferredKw}:${codeQuery}`;
+  const activePager = pager.key === filterKey ? pager : { key: filterKey, cursor: null, history: [] };
+  const cursor = activePager.cursor;
+  const cursorHistory = activePager.history;
+  const page = cursorHistory.length + 1;
 
-  const pullOnce = () =>
-    api.getScan(sid).then((s) => setIfChanged(setScan, s)).catch(() => {});
+  const pullOnce = useCallback(async () => {
+    const next = await api.scanSummary(sid);
+    setIfChanged(setScan, next);
+  }, [sid]);
+
+  const loadResults = useCallback(
+    async (atCursor: string | null, showLoading = false) => {
+      const request = ++resultRequest.current;
+      if (showLoading) setResultsLoading(true);
+      try {
+        const data = await api.scanResults(sid, {
+          cursor: atCursor,
+          limit: size,
+          state: onlyAlive ? "alive" : "all",
+          q: deferredKw,
+          code: codeQuery,
+        });
+        if (request !== resultRequest.current) return;
+        setResults(data.items || []);
+        setResultTotal(data.filtered_total || 0);
+        setNextCursor(data.next_cursor || null);
+      } finally {
+        if (request === resultRequest.current) setResultsLoading(false);
+      }
+    },
+    [sid, size, onlyAlive, deferredKw, codeQuery],
+  );
+
+  const scanRunning = ["queued", "running"].includes(scan?.status);
 
   useEffect(() => {
-    let t: number | undefined;
-    const pull = () =>
-      api.getScan(sid).then((s) => {
-        setIfChanged(setScan, s);
-        // poll while running (incl. a reverify pass on a finished scan)
-        if (s?.status === "running") t = window.setTimeout(pull, 3000);
-      }).catch(() => {});
-    pull();
-    return () => clearTimeout(t);
-  }, [sid]);
+    pullOnce().catch(() => {});
+  }, [pullOnce]);
+  usePolling(pullOnce, 3000, scanRunning);
+
+  useEffect(() => {
+    loadResults(cursor, true).catch(() => {});
+  }, [loadResults, cursor]);
+
+  useEffect(() => {
+    if (wasRunning.current && !scanRunning) loadResults(cursor).catch(() => {});
+    wasRunning.current = scanRunning;
+  }, [scanRunning, loadResults, cursor]);
+
+  usePolling(() => loadResults(cursor), 3000, scanRunning);
 
   /* URL-synced list state */
   useEffect(() => {
@@ -53,32 +94,14 @@ function ScanResults() {
     const set = (k: string, v: string, keep: boolean) =>
       keep ? q.set(k, v) : q.delete(k);
     set("id", String(sid), true);
-    set("page", String(page), page > 1);
     set("size", String(size), size !== 20);
     set("alive", "1", onlyAlive);
     set("kw", scanKw.trim(), !!scanKw.trim());
     set("code", resCodeFilter.trim(), !!resCodeFilter.trim());
     const qs = q.toString();
     if (qs !== sp.toString()) router.replace(`/scans/?${qs}`, { scroll: false });
-  }, [page, size, onlyAlive, scanKw, resCodeFilter]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => { setPage(1); }, [onlyAlive, scanKw, resCodeFilter]);
-
-  const deadCount = useMemo(
-    () => (scan?.results || []).filter((r: any) => !r.alive).length,
-    [scan]);
-
-  const filteredResults = useMemo(() => {
-    const rows = scan?.results || [];
-    const kw = scanKw.trim().toLowerCase();
-    const range = parseCodeRange(resCodeFilter);
-    return rows.filter((r: any) => {
-      if (onlyAlive && !r.alive) return false;
-      if (range && !(r.status_code >= range.lo && r.status_code <= range.hi)) return false;
-      if (!kw) return true;
-      return [r.final_url, r.url, r.title, r.fingerprints, r.protection]
-        .filter(Boolean).join(" ").toLowerCase().includes(kw);
-    });
-  }, [scan, onlyAlive, scanKw, resCodeFilter]);
+  }, [size, onlyAlive, scanKw, resCodeFilter]); // eslint-disable-line react-hooks/exhaustive-deps
+  const deadCount = scan?.result_counts?.dead || 0;
 
   const cols = useMemo<Col<any>[]>(() => [
     { key: "alive", title: "状态", width: 100,
@@ -145,19 +168,22 @@ function ScanResults() {
                 {scan.kind === "rescan" ? "二次扫描" : "全量扫描"}
               </Tag>
               <Tag>存活 {scan.alive}/{scan.total}</Tag>
-              {scan.status === "running" && (
+              {["queued", "running"].includes(scan.status) && (
                 <Tag color="orange">
-                  {scan.stage === "reverify" ? "复核中" : "运行中"}
+                  {scan.status === "queued" ? "排队中" : scan.stage === "reverify" ? "复核中" : "运行中"}
                 </Tag>
               )}
             </>
           )}
-          {scan && scan.status !== "running" && deadCount > 0 && (
+          {scan && !["queued", "running"].includes(scan.status) && deadCount > 0 && (
             <button className="btn btn-sm" disabled={reverifying}
               onClick={async () => {
                 setReverifying(true);
                 try { await api.reverifyScan(sid); }
-                finally { setReverifying(false); pullOnce(); }
+                finally {
+                  setReverifying(false);
+                  pullOnce().catch(() => {});
+                }
               }}>
               {reverifying ? "复核中…" : `复核失活 (${deadCount})`}
             </button>
@@ -177,8 +203,31 @@ function ScanResults() {
             {scan.options?.fingerprint === false && " · 未指纹识别"}
           </div>
         )}
-        <DataTable cols={shown} rows={filteredResults} loading={!scan}
-          pagerState={{ page, pageSize: size, onChange: (p, s) => { setSize(s); setPage(s !== size ? 1 : p); } }}
+        <DataTable cols={shown} rows={results} loading={!scan || resultsLoading}
+          remotePager={{
+            page,
+            pageSize: size,
+            total: resultTotal,
+            hasPrevious: cursorHistory.length > 0,
+            hasNext: !!nextCursor,
+            onPrevious: () => {
+              const previous = cursorHistory[cursorHistory.length - 1] ?? null;
+              setPager({
+                key: filterKey,
+                cursor: previous,
+                history: cursorHistory.slice(0, -1),
+              });
+            },
+            onNext: () => {
+              if (!nextCursor) return;
+              setPager({
+                key: filterKey,
+                cursor: nextCursor,
+                history: [...cursorHistory, cursor],
+              });
+            },
+            onPageSizeChange: setSize,
+          }}
           empty={scan ? <Empty text="该轮没有结果" /> : undefined} />
       </div>
     </div>

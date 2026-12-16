@@ -36,8 +36,7 @@ async function doLogin() {
   if (!password.value) return message.warning('请输入密码')
   loading.value = true
   try {
-    const { data } = await api.login(password.value)
-    localStorage.setItem('scan_token', data.token)
+    await api.login(password.value)
     router.replace(route.query.next || '/')
   } catch (e) {
     message.error(e.response?.data?.detail || '密码错误')

@@ -141,7 +141,7 @@ export default function DashboardPage() {
                   <div className="flex-1 min-w-0">
                     <div className="text-[13.5px] font-medium truncate">{s.project_name}</div>
                     <div className="text-[11.5px] text-[var(--fg-3)]">
-                      轮次 #{s.id} · {s.status === "running" ? `进行中 ${s.done}/${s.total}` : `存活 ${s.alive}/${s.total}`}
+                      轮次 #{s.id} · {["queued", "running"].includes(s.status) ? `${s.status === "queued" ? "排队中" : "进行中"} ${s.done}/${s.total}` : `存活 ${s.alive}/${s.total}`}
                     </div>
                   </div>
                   <span className="text-[11.5px] text-[var(--fg-3)] whitespace-nowrap">{ago(s.started_at)}</span>

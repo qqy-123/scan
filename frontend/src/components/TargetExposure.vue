@@ -116,7 +116,7 @@ const lastRun = computed(() => {
   return ts.length ? ts[ts.length - 1] : null
 })
 const runningNow = computed(() =>
-  props.running || runs.value.some((r) => r.status === 'running'))
+  props.running || runs.value.some((r) => ['queued', 'running'].includes(r.status)))
 
 async function load() {
   loading.value = true

@@ -4,6 +4,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { Radar, Crosshair, Info, Database, ArrowLeft } from "lucide-react";
 import { api } from "@/lib/api";
 import { fmtTime, setIfChanged } from "@/lib/fmt";
+import { usePolling } from "@/lib/use-polling";
 import { Confirm, Empty, Modal, Popover, Stat, Tabs, Tag, msg } from "@/components/ui";
 import { DataTable, type Col } from "@/components/data-table";
 import { ExposureScanModal } from "@/components/exposure-scan-modal";
@@ -27,6 +28,15 @@ function ExposurePage() {
   const router = useRouter();
   const sp = useSearchParams();
   const [runs, setRuns] = useState<any[]>([]);
+  const [total, setTotal] = useState(0);
+  const [pageSize, setPageSize] = useState(8);
+  const [pager, setPager] = useState<{
+    key: string;
+    cursor: string | null;
+    history: (string | null)[];
+  }>({ key: "", cursor: null, history: [] });
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [activeCount, setActiveCount] = useState(0);
   const [stats, setStats] = useState<any>({});
   const [loading, setLoading] = useState(false);
   const [selected, setSelected] = useState<any>(null);
@@ -36,37 +46,82 @@ function ExposurePage() {
   });
   const [diffTab, setDiffTab] = useState("new");
   const resultRef = useRef<HTMLDivElement>(null);
-  const loaded = useRef(false);
+  const requestId = useRef(0);
+  const pagerKey = String(pageSize);
+  const activePager =
+    pager.key === pagerKey ? pager : { key: pagerKey, cursor: null, history: [] };
+  const cursor = activePager.cursor;
+  const history = activePager.history;
+  const page = history.length + 1;
+  const wantedRun = Number(sp.get("run")) || null;
 
-  const load = useCallback(async () => {
-    if (!loaded.current) setLoading(true);
+  const refreshStats = useCallback(async () => {
+    const next = await api.exposureStats();
+    setIfChanged(setStats, next);
+  }, []);
+
+  const loadPage = useCallback(async (atCursor: string | null, showLoading = false) => {
+    const request = ++requestId.current;
+    if (showLoading) setLoading(true);
     try {
-      api.exposureStats()
-        .then((s) => setIfChanged(setStats, s)).catch(() => {});
-      const list = await api.listExposureAll();
-      setIfChanged(setRuns, list);
+      const data = await api.exposureRuns({ cursor: atCursor, limit: pageSize });
+      if (request !== requestId.current) return;
+      const items = data.items || [];
+      setRuns(items);
+      setTotal(data.filtered_total || 0);
+      setNextCursor(data.next_cursor || null);
+      setActiveCount(data.active_count || 0);
       setSelected((sel: any) => {
         if (!sel) {
-          const want = Number(sp.get("run"));
-          const hit = want && list.find((r: any) => r.id === want);
-          return hit || list.find((r: any) => r.status === "done") || list[0] || null;
+          if (wantedRun) return items.find((r: any) => r.id === wantedRun) || null;
+          return items.find((r: any) => r.status === "done") || items[0] || null;
         }
-        const next = list.find((r: any) => r.id === sel.id) || sel;
+        const next = items.find((r: any) => r.id === sel.id) || sel;
         return JSON.stringify(next) === JSON.stringify(sel) ? sel : next;
       });
     } finally {
-      loaded.current = true;
-      setLoading(false);
+      if (request === requestId.current) {
+        setLoading(false);
+      }
     }
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [pageSize, wantedRun]);
 
-  useEffect(() => { load(); }, [load]);
+  const refresh = useCallback(async () => {
+    await Promise.all([refreshStats(), loadPage(cursor)]);
+  }, [refreshStats, loadPage, cursor]);
+
   useEffect(() => {
-    const t = setInterval(() => {
-      if (runs.some((r) => r.status === "running" || r.deep_status === "running")) load();
-    }, 3000);
-    return () => clearInterval(t);
-  }, [runs, load]);
+    refreshStats().catch(() => {});
+  }, [refreshStats]);
+  useEffect(() => {
+    loadPage(cursor, true).catch(() => {});
+  }, [loadPage, cursor]);
+  useEffect(() => {
+    if (!wantedRun || selected?.id === wantedRun) return;
+    const hit = runs.find((run) => run.id === wantedRun);
+    if (hit) {
+      setSelected(hit);
+      return;
+    }
+    let cancelled = false;
+    api.exposureSummary(wantedRun).then((summary) => {
+      if (!cancelled) setSelected(summary);
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [wantedRun, selected?.id, runs]);
+  usePolling(refresh, 3000, activeCount > 0);
+
+  const resetToFirst = useCallback(() => {
+    const nextPager = { key: pagerKey, cursor: null, history: [] };
+    setSelected(null);
+    if (wantedRun) router.replace("/exposure/", { scroll: false });
+    refreshStats().catch(() => {});
+    if (cursor === null) {
+      loadPage(null, true).catch(() => {});
+    } else {
+      setPager(nextPager);
+    }
+  }, [cursor, loadPage, pagerKey, refreshStats, router, wantedRun]);
 
   const viewRun = (r: any) => {
     setSelected(r);
@@ -108,10 +163,11 @@ function ExposurePage() {
         );
       } },
     { key: "status", title: "状态", width: 190,
-      render: (r) => r.status === "running"
+      render: (r) => ["queued", "running"].includes(r.status)
         ? <><Tag color="processing" className="pulsing">{r.done}/{r.total}</Tag>
             {r.stage && <span className="text-[11.5px] text-[var(--fg-3)] ml-1">{r.stage}</span>}</>
         : r.status === "done" ? <Tag color="green">done</Tag>
+        : r.status === "cancelled" ? <Tag>已取消</Tag>
         : <Tag color="red">{r.status}</Tag> },
     { key: "found", title: "发现", width: 80,
       render: (r) => (
@@ -119,10 +175,11 @@ function ExposurePage() {
           {r.found}</span>
       ) },
     { key: "deep", title: "深扫", width: 140,
-      render: (r) => r.deep_status === "running"
+      render: (r) => ["queued", "running"].includes(r.deep_status)
         ? <Tag color="processing" className="pulsing">深扫中 {r.deep_done}/{r.deep_total}</Tag>
         : r.deep_status === "done" ? <Tag color="green">已深扫</Tag>
         : r.deep_status === "failed" ? <Tag color="red">深扫失败</Tag>
+        : r.deep_status === "cancelled" ? <Tag>已取消</Tag>
         : <span className="muted">-</span> },
     { key: "started_at", title: "开始时间", width: 150, render: (r) => fmtTime(r.started_at) },
     { key: "finished_at", title: "结束时间", width: 150, render: (r) => fmtTime(r.finished_at) },
@@ -130,9 +187,9 @@ function ExposurePage() {
       render: (r) => (
         <div className="flex gap-1 flex-wrap" onClick={(e) => e.stopPropagation()}>
           <button className="btn btn-sm" onClick={() => viewRun(r)}>查看</button>
-          {r.status === "done" && r.deep_status !== "running" && (
+          {r.status === "done" && !["queued", "running"].includes(r.deep_status) && (
             <button className="btn btn-sm" onClick={async () => {
-              try { await api.deepScanExposure(r.id, 120); load(); } catch {}
+              try { await api.deepScanExposure(r.id, 120); await refresh(); } catch {}
             }}>{r.deep_status === "done" ? "重新深扫" : "深扫"}</button>
           )}
           {r.status === "done" && (
@@ -152,14 +209,25 @@ function ExposurePage() {
           )}
           <Confirm title="删除该次测绘及结果？" onOk={async () => {
             await api.deleteExposure(r.id);
-            if (selected?.id === r.id) setSelected(null);
-            load();
+            let nextCursor = null;
+            if (history.length > 0) {
+              nextCursor = history[history.length - 1] ?? null;
+              setPager({ key: pagerKey, cursor: nextCursor, history: history.slice(0, -1) });
+            }
+            if (selected?.id === r.id) {
+              setSelected(null);
+              if (wantedRun === r.id) router.replace("/exposure/", { scroll: false });
+            }
+            await refreshStats();
+            if (nextCursor === cursor) {
+              await loadPage(nextCursor, true);
+            }
           }}>
             <button className="btn btn-sm btn-danger">删除</button>
           </Confirm>
         </div>
       ) },
-  ], [selected, load]); // eslint-disable-line react-hooks/exhaustive-deps
+  ], [selected, wantedRun, router, cursor, refresh, history, pagerKey, refreshStats, loadPage]);
 
   const diffCols = useMemo<Col<any>[]>(() => [
     { key: "url", title: "URL",
@@ -204,7 +272,32 @@ function ExposurePage() {
             <Radar size={13} /> 发起测绘
           </button>
         </div>
-        <DataTable cols={runCols} rows={runs} loading={loading} pageSize={8}
+        <DataTable cols={runCols} rows={runs} loading={loading}
+          pageSizeOptions={[8, 20, 50]}
+          remotePager={{
+            page,
+            pageSize,
+            total,
+            hasPrevious: history.length > 0,
+            hasNext: Boolean(nextCursor),
+            onPrevious: () => {
+              const previous = history[history.length - 1] ?? null;
+              setPager({ key: pagerKey, cursor: previous, history: history.slice(0, -1) });
+            },
+            onNext: () => {
+              if (nextCursor) {
+                setPager({
+                  key: pagerKey,
+                  cursor: nextCursor,
+                  history: [...history, cursor],
+                });
+              }
+            },
+            onPageSizeChange: (nextSize) => {
+              setPageSize(nextSize);
+              setPager({ key: String(nextSize), cursor: null, history: [] });
+            },
+          }}
           onRow={viewRun}
           empty={
             <div className="py-8 text-center">
@@ -227,11 +320,13 @@ function ExposurePage() {
               router.replace("/exposure/", { scroll: false });
             }}><ArrowLeft size={13} /> 返回列表</button>
           </div>
-          <ExposureResults runId={selected.id} />
+          <ExposureResults runId={selected.id}
+            refreshKey={`${selected.status}:${selected.deep_status}`} />
         </div>
       )}
 
-      <ExposureScanModal open={showScan} onClose={() => setShowScan(false)} onStarted={load} />
+      <ExposureScanModal open={showScan} onClose={() => setShowScan(false)}
+        onStarted={resetToFirst} />
 
       <Modal open={diff.open} onClose={() => setDiff((d) => ({ ...d, open: false }))}
         title="与上一轮对比" width={780}>

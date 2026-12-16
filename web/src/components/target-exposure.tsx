@@ -1,7 +1,8 @@
 "use client";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "@/lib/api";
 import { fmtTime, setIfChanged } from "@/lib/fmt";
+import { usePolling } from "@/lib/use-polling";
 import { Modal, Spin, Tag } from "@/components/ui";
 import { ColSettings, DataTable, useColPrefs, type Col } from "@/components/data-table";
 import { FpTags } from "@/components/fp-tags";
@@ -31,37 +32,68 @@ export function TargetExposure({
   onScan: (t: any) => void;
 }) {
   const [rows, setRows] = useState<any[]>([]);
-  const [runs, setRuns] = useState<any[]>([]);
+  const [summary, setSummary] = useState<any>({ runs: [], result_counts: {} });
   const [loading, setLoading] = useState(false);
-  const timer = useRef<ReturnType<typeof setInterval> | null>(null);
-  const loaded = useRef(false);
+  const [total, setTotal] = useState(0);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [pageSize, setPageSize] = useState(10);
+  const [pager, setPager] = useState<{
+    key: string;
+    cursor: string | null;
+    history: (string | null)[];
+  }>({ key: "", cursor: null, history: [] });
+  const requestId = useRef(0);
+  const pageKey = `${target.id}:${pageSize}`;
+  const activePager =
+    pager.key === pageKey ? pager : { key: pageKey, cursor: null, history: [] };
+  const cursor = activePager.cursor;
+  const history = activePager.history;
+  const page = history.length + 1;
+  const runs = summary.runs || [];
 
-  const runningNow = running || runs.some((r) => r.status === "running");
-  const surfaceCount = rows.filter((r) => r.surface).length;
+  const runningNow =
+    running || runs.some((r: any) => ["queued", "running"].includes(r.status));
+  const surfaceCount = summary.result_counts?.surfaces || 0;
   const lastRun = useMemo(() => {
-    const ts = [...runs.map((r) => r.started_at), ...rows.map((r) => r.run_started)]
+    const ts = [...runs.map((r: any) => r.started_at), ...rows.map((r: any) => r.run_started)]
       .filter(Boolean).sort();
     return ts.length ? ts[ts.length - 1] : null;
   }, [runs, rows]);
 
-  const load = async () => {
-    if (!loaded.current) setLoading(true);
-    try {
-      const d = await api.targetExposure(target.id);
-      setIfChanged(setRows, d.results || []);
-      setIfChanged(setRuns, d.runs || []);
-    } finally {
-      loaded.current = true;
-      setLoading(false);
-    }
-  };
+  const loadSummary = useCallback(async () => {
+    setIfChanged(setSummary, await api.targetExposureSummary(target.id));
+  }, [target.id]);
 
-  useEffect(() => { load(); }, [target.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  const loadPage = useCallback(async (atCursor: string | null, showLoading = false) => {
+    const currentRequest = ++requestId.current;
+    if (showLoading) setLoading(true);
+    try {
+      const d = await api.targetExposureResults(target.id, {
+        cursor: atCursor,
+        limit: pageSize,
+      });
+      if (currentRequest !== requestId.current) return;
+      setRows(d.items || []);
+      setTotal(d.filtered_total || 0);
+      setNextCursor(d.next_cursor || null);
+    } finally {
+      if (currentRequest === requestId.current) setLoading(false);
+    }
+  }, [pageSize, target.id]);
+
   useEffect(() => {
-    if (timer.current) clearInterval(timer.current);
-    if (runningNow) timer.current = setInterval(load, 5000);
-    return () => { if (timer.current) clearInterval(timer.current); };
-  }, [runningNow]); // eslint-disable-line react-hooks/exhaustive-deps
+    loadSummary().catch(() => {});
+  }, [loadSummary]);
+
+  useEffect(() => {
+    loadPage(cursor, true).catch(() => {});
+  }, [cursor, loadPage]);
+
+  usePolling(
+    () => Promise.all([loadSummary(), loadPage(cursor)]),
+    5000,
+    runningNow,
+  );
 
   /* packet modal */
   const [pkt, setPkt] = useState({ open: false, loading: false, url: "", response: "" });
@@ -132,7 +164,7 @@ export function TargetExposure({
     <div className="px-2 py-3">
       <div className="flex items-center justify-between mb-2.5">
         <span className="text-[13px] text-[var(--fg-2)]">
-          测绘结果 <b className="text-[var(--fg)]">{rows.length}</b> 条
+          测绘结果 <b className="text-[var(--fg)]">{total}</b> 条
           {surfaceCount > 0 && (
             <>（攻击面 <b className="text-[var(--red)]">{surfaceCount}</b>）</>
           )}
@@ -140,13 +172,33 @@ export function TargetExposure({
           {runningNow && <Tag color="processing" className="ml-2 pulsing">测绘中…</Tag>}
         </span>
         <div className="flex gap-1.5">
-          <button className="btn btn-sm" onClick={load}>刷新</button>
+          <button className="btn btn-sm" onClick={() => {
+            loadSummary().catch(() => {});
+            loadPage(cursor).catch(() => {});
+          }}>刷新</button>
           <ColSettings cols={cols} visible={visible} onChange={save} />
           <button className="btn btn-sm btn-pri" disabled={running}
             onClick={() => onScan(target)}>测绘本目标</button>
         </div>
       </div>
-      <DataTable cols={shown} rows={rows} loading={loading} pageSize={10}
+      <DataTable cols={shown} rows={rows} loading={loading}
+        pageSizeOptions={[10, 20, 50]}
+        remotePager={{
+          page,
+          pageSize,
+          total,
+          hasPrevious: history.length > 0,
+          hasNext: !!nextCursor,
+          onPrevious: () => {
+            const previous = history[history.length - 1] ?? null;
+            setPager({ key: pageKey, cursor: previous, history: history.slice(0, -1) });
+          },
+          onNext: () => {
+            if (!nextCursor) return;
+            setPager({ key: pageKey, cursor: nextCursor, history: [...history, cursor] });
+          },
+          onPageSizeChange: setPageSize,
+        }}
         empty={<div className="py-8 text-center text-[var(--fg-3)] text-[13px]">
           该目标还没有测绘结果，点击右上角「测绘本目标」</div>} />
 

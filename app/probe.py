@@ -3,14 +3,24 @@ import hashlib
 import re
 import ssl
 import time
+from urllib.parse import urljoin
 
 import httpx
+from socksio.exceptions import SOCKSError
 
-UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"
-)
+from .net.clients import SCAN_UA as UA
+from .net.clients import make_target_client
+from .net.policy import TargetNotAllowed, validate_target_url
+from .net.proxy_pool import RotatingProxyClient, parse_proxy_list
+
 TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.S | re.I)
+RETRYABLE_TRANSPORT_ERRORS = (
+    "ConnectTimeout",
+    "ConnectError",
+    "PoolTimeout",
+    "ProxyError",
+    "RemoteProtocolError",
+)
 
 
 def _title(html: str) -> str:
@@ -32,14 +42,32 @@ async def fetch(client: httpx.AsyncClient, url: str,
         else [url]
     )
     last_err = None
+    outer_retry = not getattr(client, "is_rotating_pool", False)
+    via_proxy = bool(getattr(client, "is_rotating_pool", False))
     # connect-level failures deserve one retry: under browser-capture load a
     # wave of connects can starve past the timeout and mass-mark live targets
     # dead. Read/write errors stay single-shot.
-    for attempt in range(2 if retry else 1):
+    for attempt in range(2 if retry and outer_retry else 1):
         for cand in candidates:
             start = time.monotonic()
+            used_proxy = None
             try:
-                resp = await client.get(cand)
+                current = cand
+                for _ in range(6):
+                    if via_proxy:
+                        await validate_target_url(current, via_proxy=True)
+                    else:
+                        await validate_target_url(current)
+                    resp = await client.get(current)
+                    used_proxy = resp.extensions.get("scan_proxy") or used_proxy
+                    if resp.status_code not in {301, 302, 303, 307, 308}:
+                        break
+                    location = resp.headers.get("location")
+                    if not location:
+                        break
+                    current = urljoin(str(resp.url), location)
+                else:
+                    raise TargetNotAllowed("too many redirects")
                 elapsed = int((time.monotonic() - start) * 1000)
                 body = resp.text[:500_000]
                 return {
@@ -53,11 +81,12 @@ async def fetch(client: httpx.AsyncClient, url: str,
                     "cookies": dict(resp.cookies),
                     "html": body,
                     "error": None,
+                    "proxy": used_proxy,
                 }
-            except httpx.HTTPError as e:
+            except (httpx.HTTPError, SOCKSError, TargetNotAllowed) as e:
                 last_err = f"{type(e).__name__}: {e}"
         if attempt or not last_err or not last_err.startswith(
-            ("ConnectTimeout", "ConnectError", "PoolTimeout")
+            RETRYABLE_TRANSPORT_ERRORS
         ):
             break
         await asyncio.sleep(0.5)
@@ -72,6 +101,7 @@ async def fetch(client: httpx.AsyncClient, url: str,
         "cookies": {},
         "html": "",
         "error": last_err,
+        "proxy": None,
     }
 
 
@@ -180,10 +210,9 @@ async def fetch_favicon_hash(client: httpx.AsyncClient, final_url: str,
     """mmh3 hashes of every icon the page declares plus /favicon.ico —
     space-joined so fingerprint rules can match any source."""
     import base64
+    from urllib.parse import urljoin, urlsplit
 
     import mmh3
-
-    from urllib.parse import urljoin, urlsplit
 
     urls = []
     for tag in _LINK_ICON_RE.findall(html or ""):
@@ -209,6 +238,12 @@ async def sni_fetch(ip: str, host: str, scheme: str = "https",
     """Direct connection to `ip` speaking SNI/Host of `host` — the
     primitive for vhost collision and CDN-origin discovery. Always
     direct (never via proxy): the point is the IP itself."""
+    if any(char in host for char in "\r\n /\\"):
+        return None
+    try:
+        await validate_target_url(f"{scheme}://{ip}/")
+    except TargetNotAllowed:
+        return None
     try:
         if scheme == "https":
             ctx = ssl.create_default_context()
@@ -283,25 +318,21 @@ def _dechunk(data: bytes) -> bytes:
     return bytes(out)
 
 
-def make_client() -> httpx.AsyncClient:
+def make_client() -> httpx.AsyncClient | RotatingProxyClient:
     from . import store
 
     cfg = store.get_settings()
-    timeout = httpx.Timeout(
-        connect=cfg["connect_timeout"],
-        read=cfg["read_timeout"],
-        write=8,
-        pool=30,
-    )
-    return httpx.AsyncClient(
-        verify=False,
-        proxy=cfg.get("proxy") or None,
-        follow_redirects=True,
-        timeout=timeout,
-        headers={
-            "User-Agent": UA,
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-        },
-        limits=httpx.Limits(max_connections=200, max_keepalive_connections=50),
-    )
+    proxies = parse_proxy_list(cfg.get("proxy"))
+    connect_timeout = cfg["connect_timeout"]
+    read_timeout = cfg["read_timeout"]
+
+    def factory(proxy: str):
+        return make_target_client(
+            proxy=proxy,
+            connect_timeout=connect_timeout,
+            read_timeout=read_timeout,
+        )
+
+    if not proxies:
+        return factory(None)
+    return RotatingProxyClient(proxies, factory)

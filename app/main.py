@@ -1,47 +1,78 @@
-import asyncio
 import csv
-import hashlib
-import hmac
 import io
 import json
+import tempfile
+import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Request, UploadFile
+from fastapi import FastAPI, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
-
 from pydantic import BaseModel
 
 from . import fingerprint as fp
-from . import exposure, ingest, learn, pipeline, store, traffic
+from . import ingest, learn, store, traffic
+from .jobs import repository as jobs
+from .net.proxy_pool import parse_proxy_list
+from .read_models import exposure_results as exposure_views
+from .read_models import exposure_runs as exposure_run_views
+from .read_models import projects as project_views
+from .read_models import scan_results
+from .security.policy import SAFE_METHODS, cookie_secure, same_origin, session_ttl
+from .security.secrets import SecretCannotDecrypt, SecretNotConfigured
+from .security.sessions import SESSION_COOKIE, new_token
 
 BASE = Path(__file__).resolve().parent.parent
 DIST = BASE / "web" / "out"
 if not DIST.is_dir():
     DIST = BASE / "frontend" / "dist"  # legacy Vue build (rollback path)
 
-app = FastAPI(title="scan")
+@asynccontextmanager
+async def _lifespan(_app):
+    _startup()
+    try:
+        yield
+    finally:
+        store.close_pool()
+
+
+app = FastAPI(title="scan", lifespan=_lifespan)
 
 
 # ---------------- auth ----------------
-
-def _expected_token() -> str:
-    """Session token bound to the current password hash: changing the
-    password invalidates every issued token."""
-    return hmac.new(
-        store.auth_secret().encode(), store.password_hash().encode(),
-        hashlib.sha256,
-    ).hexdigest()
 
 
 @app.middleware("http")
 async def auth_gate(request: Request, call_next):
     p = request.url.path
-    if p.startswith("/api/") and p != "/api/login":
-        tok = request.headers.get("authorization", "")
-        tok = tok[7:] if tok.lower().startswith("bearer ") else tok
-        if not hmac.compare_digest(tok, _expected_token()):
+    protected = (p.startswith("/api/") and p != "/api/login") or p.startswith(
+        "/screenshots/"
+    )
+    if protected:
+        authorization = request.headers.get("authorization", "")
+        bearer = (
+            authorization[7:].strip()
+            if authorization.lower().startswith("bearer ")
+            else ""
+        )
+        cookie = request.cookies.get(SESSION_COOKIE, "")
+        token = bearer or cookie
+        digest = store.validate_session(token)
+        if digest is None:
             return JSONResponse({"detail": "unauthorized"}, status_code=401)
-    return await call_next(request)
+        if (
+            not bearer
+            and request.method.upper() not in SAFE_METHODS
+            and not same_origin(request)
+        ):
+            return JSONResponse({"detail": "cross-site request rejected"}, status_code=403)
+        request.state.session_token = token
+        request.state.session_hash = digest
+    response = await call_next(request)
+    if p.startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "no-store")
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    return response
 
 
 class LoginIn(BaseModel):
@@ -49,47 +80,64 @@ class LoginIn(BaseModel):
 
 
 @app.post("/api/login")
-def login(body: LoginIn):
+def login(body: LoginIn, request: Request):
+    retry_after = store.login_retry_after()
+    if retry_after:
+        raise HTTPException(
+            429,
+            "too many login attempts",
+            headers={"Retry-After": str(retry_after)},
+        )
     if not store.verify_password(body.password):
+        retry_after = store.record_login_failure()
+        if retry_after:
+            raise HTTPException(
+                429,
+                "too many login attempts",
+                headers={"Retry-After": str(retry_after)},
+            )
         raise HTTPException(401, "密码错误")
-    return {"token": _expected_token()}
+    store.clear_login_failures()
+    token = new_token()
+    ttl = session_ttl()
+    store.create_session(ttl, token)
+    response = JSONResponse({"ok": True})
+    response.set_cookie(
+        key=SESSION_COOKIE,
+        value=token,
+        max_age=ttl,
+        httponly=True,
+        secure=cookie_secure(request),
+        samesite="lax",
+        path="/",
+    )
+    return response
 
 
-@app.on_event("startup")
+@app.get("/api/session")
+def session_info():
+    return {"authenticated": True}
+
+
+@app.post("/api/logout")
+def logout(request: Request):
+    token = getattr(request.state, "session_token", "")
+    store.revoke_session(token)
+    response = JSONResponse({"ok": True})
+    response.delete_cookie(
+        key=SESSION_COOKIE,
+        path="/",
+        secure=cookie_secure(request),
+        httponly=True,
+        samesite="lax",
+    )
+    return response
+
+
 def _startup():
     store.init()
-    store.fail_orphaned_runs()
+    store.password_hash()
     traffic.SHOT_DIR.mkdir(exist_ok=True)
-
-
-# ---------------- background task registry ----------------
-# Every scan/exposure/deep worker is tracked here. A row left 'running'
-# with no live task is a zombie (worker crashed mid-run) — the boot sweep
-# only runs once, so list endpoints re-check and fail zombies at runtime;
-# otherwise the frontend would poll them forever.
-
-_TASKS: dict = {}
-
-
-def _track(key: tuple, coro) -> asyncio.Task:
-    t = asyncio.create_task(coro)
-    _TASKS[key] = t
-    t.add_done_callback(lambda _: _TASKS.pop(key, None))
-    return t
-
-
-def _sweep_zombies(scans=(), exp_runs=()) -> int:
-    scan_ids = [s["id"] for s in scans
-                if s.get("status") == "running" and ("scan", s["id"]) not in _TASKS]
-    exp_ids, deep_ids = [], []
-    for r in exp_runs:
-        live = ("exp", r["id"]) in _TASKS or ("deep", r["id"]) in _TASKS
-        if r.get("status") == "running" and not live:
-            exp_ids.append(r["id"])
-        if r.get("deep_status") == "running" and not live:
-            deep_ids.append(r["id"])
-    store.fail_zombie_runs(scan_ids, exp_ids, deep_ids)
-    return len(scan_ids) + len(exp_ids) + len(deep_ids)
 
 
 # ---------------- projects ----------------
@@ -120,9 +168,45 @@ def get_project(pid: int):
     p["targets"] = store.list_targets(pid)
     p["latest"] = {str(k): v for k, v in store.latest_results_by_target(pid).items()}
     p["scans"] = store.list_scans(pid)
-    _sweep_zombies(scans=p["scans"])
     p["running"] = store.running_scan(pid)
     return p
+
+
+@app.get("/api/projects/{pid}/summary")
+def get_project_summary(pid: int):
+    project = project_views.summary(pid)
+    if not project:
+        raise HTTPException(404)
+    return project
+
+
+@app.get("/api/projects/{pid}/targets")
+def get_project_targets_page(
+    pid: int,
+    cursor: str | None = None,
+    limit: int = 20,
+    state: str = "all",
+    q: str = "",
+    code: str = "",
+):
+    if state not in {"all", "alive", "dead", "unscanned"}:
+        raise HTTPException(400, "invalid target state")
+    lo, hi = _code_range(code)
+    try:
+        result = project_views.targets_page(
+            pid,
+            cursor=cursor,
+            limit=limit,
+            state=state,
+            query=q,
+            code_lo=lo,
+            code_hi=hi,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if not result:
+        raise HTTPException(404)
+    return result
 
 
 class ProjectUpdate(BaseModel):
@@ -232,10 +316,9 @@ async def create_scan(pid: int, body: ScanIn):
         raise HTTPException(404)
     if store.running_scan(pid):
         raise HTTPException(409, "a scan is already running for this project")
-    if body.scope == "alive":
-        total = len(store.alive_targets(pid))
-    else:
-        total = len(store.list_targets(pid))
+    if body.scope not in {"all", "alive"}:
+        raise HTTPException(400, "invalid scan scope")
+    total = store.count_targets(pid, alive_only=body.scope == "alive")
     if total == 0:
         raise HTTPException(400, "no targets to scan")
     sid = store.create_scan(
@@ -244,8 +327,9 @@ async def create_scan(pid: int, body: ScanIn):
         options=body.model_dump(),
         total=total,
     )
-    _track(("scan", sid), pipeline.run_scan(sid))
-    return {"id": sid, "total": total}
+    if sid is None:
+        raise HTTPException(409, "a scan is already running for this project")
+    return {"id": sid, "total": store.get_scan(sid)["total"]}
 
 
 @app.get("/api/scans/{sid}")
@@ -253,11 +337,79 @@ def get_scan(sid: int):
     s = store.get_scan(sid)
     if not s:
         raise HTTPException(404)
-    if _sweep_zombies(scans=[s]):
-        s = store.get_scan(sid)
     s["options"] = json.loads(s["options"] or "{}")
     s["results"] = store.list_results(sid)
     return s
+
+
+@app.get("/api/scans/{sid}/summary")
+def get_scan_summary(sid: int):
+    result = scan_results.summary(sid)
+    if not result:
+        raise HTTPException(404)
+    return result
+
+
+@app.get("/api/projects/{pid}/scans")
+def get_project_scans_page(
+    pid: int,
+    cursor: str | None = None,
+    limit: int = 20,
+):
+    try:
+        result = project_views.scans_page(pid, cursor=cursor, limit=limit)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if not result:
+        raise HTTPException(404)
+    return result
+
+
+def _code_range(value: str) -> tuple[int | None, int | None]:
+    value = value.strip()
+    if not value:
+        return None, None
+    if len(value) == 3 and value.isdigit():
+        code = int(value)
+        return code, code
+    if value.lower() in {"1xx", "2xx", "3xx", "4xx", "5xx"}:
+        start = int(value[0]) * 100
+        return start, start + 99
+    parts = value.split("-", 1)
+    if len(parts) == 2 and all(part.strip().isdigit() for part in parts):
+        lo, hi = int(parts[0]), int(parts[1])
+        if 100 <= lo <= hi <= 599:
+            return lo, hi
+    raise HTTPException(400, "invalid status code filter")
+
+
+@app.get("/api/scans/{sid}/results")
+def get_scan_results_page(
+    sid: int,
+    cursor: str | None = None,
+    limit: int = 20,
+    state: str = "all",
+    q: str = "",
+    code: str = "",
+):
+    if state not in {"all", "alive", "dead"}:
+        raise HTTPException(400, "invalid result state")
+    lo, hi = _code_range(code)
+    try:
+        result = scan_results.page(
+            sid,
+            cursor=cursor,
+            limit=limit,
+            state=state,
+            query=q,
+            code_lo=lo,
+            code_hi=hi,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if not result:
+        raise HTTPException(404)
+    return result
 
 
 @app.post("/api/scans/{sid}/reverify")
@@ -269,38 +421,43 @@ async def reverify_scan(sid: int):
     scan = store.get_scan(sid)
     if not scan:
         raise HTTPException(404)
-    if _sweep_zombies(scans=[scan]):
-        scan = store.get_scan(sid)
-    if scan["status"] == "running" or ("scan", sid) in _TASKS:
+    if scan["status"] in {"queued", "running"}:
         raise HTTPException(409, "scan already running")
     dead = len(store.dead_results(sid))
     if not dead:
         return {"ok": True, "dead": 0}
-    _track(("scan", sid), pipeline.reverify_scan(sid))
+    job_id = store.queue_reverify_scan(sid, f"reverify:{sid}:{uuid.uuid4().hex}")
+    if job_id is None:
+        raise HTTPException(409, "scan already running")
     return {"ok": True, "dead": dead}
+
+
+@app.post("/api/scans/{sid}/cancel")
+def cancel_scan(sid: int):
+    if not store.get_scan(sid):
+        raise HTTPException(404)
+    job = jobs.active_for("reverify", sid) or jobs.active_for("scan", sid)
+    if not job:
+        raise HTTPException(409, "scan is not queued or running")
+    status = jobs.request_cancel(job["id"])
+    if status == jobs.CANCELLED:
+        store.set_scan_status(sid, "cancelled")
+    return {"ok": True, "status": status}
 
 
 @app.get("/api/scans/{sid}/stats")
 def scan_stats(sid: int):
-    results = store.list_results(sid)
-    cat_count, fp_count = {}, {}
-    for r in results:
-        for f in json.loads(r["fingerprints"] or "[]"):
-            cat_count[f["category"]] = cat_count.get(f["category"], 0) + 1
-            fp_count[f["name"]] = fp_count.get(f["name"], 0) + 1
-    return {
-        "total": len(results),
-        "alive": sum(1 for r in results if r["alive"]),
-        "by_category": cat_count,
-        "top_fingerprints": sorted(fp_count.items(), key=lambda x: -x[1])[:20],
-    }
+    result = scan_results.stats(sid)
+    if not result:
+        raise HTTPException(404)
+    return result
 
 
 # ---------------- results ----------------
 
 @app.get("/api/results/{rid}")
 def get_result(rid: int):
-    r = store.get_result(rid)
+    r = scan_results.result_detail(rid)
     if not r:
         raise HTTPException(404)
     r["fingerprints"] = json.loads(r["fingerprints"] or "[]")
@@ -350,29 +507,25 @@ async def create_exposure(pid: int, body: ExposureIn):
     if not store.get_project(pid):
         raise HTTPException(404)
     if body.target_ids:
-        total = len(store.targets_by_ids(pid, body.target_ids))
+        total = store.count_targets_by_ids(pid, body.target_ids)
     else:
-        total = len(
-            store.alive_targets(pid)
-            if body.scope == "alive"
-            else store.list_targets(pid)
-        )
+        total = store.count_targets(pid, alive_only=body.scope == "alive")
     if total == 0:
         raise HTTPException(400, "no targets to scan")
-    running = [r for r in store.list_exposure_runs(pid) if r["status"] == "running"]
-    if running:
+    if store.running_exposure(pid):
         raise HTTPException(409, "an exposure scan is already running")
-    rid = store.create_exposure_run(pid, body.model_dump(), total)
-    _track(("exp", rid), exposure.run_exposure(rid))
-    return {"id": rid, "total": total}
+    rid = store.create_exposure_run(pid, body.model_dump())
+    if rid is None:
+        if store.running_exposure(pid):
+            raise HTTPException(409, "an exposure scan is already running")
+        raise HTTPException(400, "no targets to scan")
+    run = store.get_exposure_run(rid)
+    return {"id": rid, "total": run["total"]}
 
 
 @app.get("/api/exposure")
 def list_exposure_all():
-    runs = store.list_exposure_runs()
-    if _sweep_zombies(exp_runs=runs):
-        runs = store.list_exposure_runs()
-    return runs
+    return store.list_exposure_runs()
 
 
 # NOTE: must precede /api/exposure/{rid} or "stats" is parsed as an int rid
@@ -381,17 +534,109 @@ def exposure_stats():
     return store.exposure_stats()
 
 
+@app.get("/api/exposure/page")
+def exposure_runs_page(
+    project_id: int | None = None,
+    cursor: str | None = None,
+    limit: int = 20,
+):
+    try:
+        result = exposure_run_views.runs_page(
+            project_id=project_id, cursor=cursor, limit=limit
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if result is None:
+        raise HTTPException(404)
+    return result
+
+
 @app.get("/api/projects/{pid}/exposure")
 def list_exposure(pid: int):
-    runs = store.list_exposure_runs(pid)
-    if _sweep_zombies(exp_runs=runs):
-        runs = store.list_exposure_runs(pid)
-    return runs
+    return store.list_exposure_runs(pid)
 
 
 @app.get("/api/targets/{tid}/exposure")
 def target_exposure(tid: int):
     return store.list_target_exposure(tid)
+
+
+@app.get("/api/targets/{tid}/exposure/summary")
+def target_exposure_summary(tid: int):
+    result = exposure_views.target_summary(tid)
+    if not result:
+        raise HTTPException(404)
+    return result
+
+
+@app.get("/api/targets/{tid}/exposure/results")
+def target_exposure_results(
+    tid: int,
+    cursor: str | None = None,
+    limit: int = 10,
+    q: str = "",
+    code: str = "",
+    surface: bool = False,
+    severity: list[int] = Query(default=[]),
+    tag: list[str] = Query(default=[]),
+):
+    lo, hi = _code_range(code)
+    try:
+        result = exposure_views.target_page(
+            tid,
+            cursor=cursor,
+            limit=limit,
+            query=q,
+            code_lo=lo,
+            code_hi=hi,
+            surface=surface,
+            severities=severity,
+            tags=tag,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if not result:
+        raise HTTPException(404)
+    return result
+
+
+@app.get("/api/exposure/{rid}/summary")
+def exposure_summary(rid: int):
+    result = exposure_views.summary(rid)
+    if not result:
+        raise HTTPException(404)
+    return result
+
+
+@app.get("/api/exposure/{rid}/results")
+def exposure_results(
+    rid: int,
+    cursor: str | None = None,
+    limit: int = 20,
+    q: str = "",
+    code: str = "",
+    surface: bool = False,
+    severity: list[int] = Query(default=[]),
+    tag: list[str] = Query(default=[]),
+):
+    lo, hi = _code_range(code)
+    try:
+        result = exposure_views.page(
+            rid,
+            cursor=cursor,
+            limit=limit,
+            query=q,
+            code_lo=lo,
+            code_hi=hi,
+            surface=surface,
+            severities=severity,
+            tags=tag,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if not result:
+        raise HTTPException(404)
+    return result
 
 
 @app.get("/api/exposure/{rid}")
@@ -416,12 +661,33 @@ async def deep_scan_exposure(rid: int, body: DeepScanIn = None):
         raise HTTPException(404)
     if run["status"] != "done":
         raise HTTPException(409, "exposure scan is still running")
-    if run.get("deep_status") == "running":
+    if run.get("deep_status") in {"queued", "running"}:
         raise HTTPException(409, "deep scan is already running")
     limit = min(max(1, (body.limit if body else 120)), 1000)
-    _track(("deep", rid), exposure.run_deep_scan(
-        rid, limit, fingerprint=body.fingerprint if body else None))
-    return {"ok": True}
+    job_id = store.queue_exposure_deep(
+        rid,
+        {"limit": limit, "fingerprint": body.fingerprint if body else None},
+        f"deep:{rid}:{uuid.uuid4().hex}",
+    )
+    if job_id is None:
+        raise HTTPException(409, "deep scan is already running")
+    return {"ok": True, "job": job_id}
+
+
+@app.post("/api/exposure/{rid}/cancel")
+def cancel_exposure(rid: int):
+    if not store.get_exposure_run(rid):
+        raise HTTPException(404)
+    job = jobs.active_for("deep_scan", rid) or jobs.active_for("exposure", rid)
+    if not job:
+        raise HTTPException(409, "exposure scan is not queued or running")
+    status = jobs.request_cancel(job["id"])
+    if status == jobs.CANCELLED:
+        if job["kind"] == "deep_scan":
+            store.set_exposure_deep_status(rid, "cancelled")
+        else:
+            store.set_exposure_status(rid, "cancelled")
+    return {"ok": True, "status": status}
 
 
 @app.get("/api/exposure/result/{row_id}/response")
@@ -458,35 +724,59 @@ _EXPORT_COLS = ["url", "kind", "hint", "status_code", "title", "surface",
                 "final_url", "screenshot"]
 
 
+def _csv_export_chunks(rid: int):
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(_EXPORT_COLS)
+
+    def flush() -> bytes:
+        data = buffer.getvalue().encode("utf-8")
+        buffer.seek(0)
+        buffer.truncate(0)
+        return data
+
+    yield b"\xef\xbb\xbf" + flush()
+    for row in store.iter_exposure_results(rid):
+        writer.writerow(_export_row(row))
+        if buffer.tell() >= 64 * 1024:
+            yield flush()
+    if buffer.tell():
+        yield flush()
+
+
+def _xlsx_export_chunks(rid: int):
+    import openpyxl
+
+    with tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024, mode="w+b") as tmp:
+        workbook = openpyxl.Workbook(write_only=True)
+        sheet = workbook.create_sheet("exposure")
+        sheet.append(_EXPORT_COLS)
+        for row in store.iter_exposure_results(rid):
+            sheet.append(_export_row(row))
+        workbook.save(tmp)
+        tmp.seek(0)
+        while True:
+            chunk = tmp.read(64 * 1024)
+            if not chunk:
+                break
+            yield chunk
+
+
 @app.get("/api/exposure/{rid}/export")
 def export_exposure(rid: int, fmt: str = "csv"):
     if not store.get_exposure_run(rid):
         raise HTTPException(404)
-    rows = store.list_exposure_results(rid)
+    if fmt not in {"csv", "xlsx"}:
+        raise HTTPException(400, "unsupported export format")
     fname = f"exposure_{rid}.{fmt}"
     if fmt == "xlsx":
-        import openpyxl
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.title = "exposure"
-        ws.append(_EXPORT_COLS)
-        for r in rows:
-            ws.append(_export_row(r))
-        buf = io.BytesIO()
-        wb.save(buf)
-        buf.seek(0)
         return StreamingResponse(
-            buf,
+            _xlsx_export_chunks(rid),
             media_type="application/vnd.openxmlformats-officedocument."
                        "spreadsheetml.sheet",
             headers={"Content-Disposition": f'attachment; filename="{fname}"'})
-    buf = io.StringIO()
-    w = csv.writer(buf)
-    w.writerow(_EXPORT_COLS)
-    for r in rows:
-        w.writerow(_export_row(r))
     return StreamingResponse(
-        io.BytesIO(buf.getvalue().encode("utf-8-sig")),
+        _csv_export_chunks(rid),
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{fname}"'})
 
@@ -495,39 +785,10 @@ def export_exposure(rid: int, fmt: str = "csv"):
 def exposure_diff(rid: int):
     """New / gone / changed results vs the previous completed run of the
     same project — asset-change monitoring."""
-    run = store.get_exposure_run(rid)
-    if not run:
+    result = exposure_views.diff(rid)
+    if not result:
         raise HTTPException(404)
-    prev = next((r for r in store.list_exposure_runs(run["project_id"])
-                 if r["status"] == "done" and r["id"] < rid), None)
-    if not prev:
-        return {"prev": None, "new": [], "gone": [], "changed": [],
-                "new_count": 0, "gone_count": 0, "changed_count": 0}
-    cur = {r["url"]: r for r in store.list_exposure_results(rid)}
-    old = {r["url"]: r for r in store.list_exposure_results(prev["id"])}
-    pick = lambda r: {k: r.get(k) for k in
-                      ("url", "kind", "hint", "status_code", "title", "surface")}
-    changed = []
-    for u in cur.keys() & old.keys():
-        a, b = old[u], cur[u]
-        if (a.get("status_code"), a.get("title"), a.get("fingerprints")) != \
-                (b.get("status_code"), b.get("title"), b.get("fingerprints")):
-            changed.append({"url": u,
-                            "old_status": a.get("status_code"),
-                            "new_status": b.get("status_code"),
-                            "old_title": a.get("title"),
-                            "new_title": b.get("title")})
-    new_rows = sorted((pick(cur[u]) for u in cur.keys() - old.keys()),
-                      key=lambda x: x["url"])
-    gone_rows = sorted((pick(old[u]) for u in old.keys() - cur.keys()),
-                       key=lambda x: x["url"])
-    return {
-        "prev": prev["id"], "prev_time": prev.get("finished_at"),
-        "new": new_rows[:500], "gone": gone_rows[:500],
-        "changed": changed[:200],
-        "new_count": len(new_rows), "gone_count": len(gone_rows),
-        "changed_count": len(changed),
-    }
+    return result
 
 
 # ---------------- settings / system ----------------
@@ -550,18 +811,29 @@ def get_settings():
 @app.put("/api/settings")
 def update_settings(body: dict):
     body = dict(body)
+    if "proxy" in body:
+        try:
+            body["proxy"] = "\n".join(parse_proxy_list(body["proxy"]))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
     new_pw = body.pop("new_password", None)
     if new_pw is not None:
         new_pw = str(new_pw).strip()
-        if len(new_pw) < 6:
-            raise HTTPException(400, "密码至少 6 位")
-        store.set_password(new_pw)  # invalidates all issued tokens
+        if len(new_pw) < 12:
+            raise HTTPException(400, "密码至少 12 位")
     # masked or blank key display values are not written back — only real
     # new keys (an empty *_key can never be a deliberate clear here)
     body = {k: v for k, v in body.items()
             if not (k.endswith("_key")
                     and ("****" in str(v) or not str(v).strip()))}
-    store.set_settings(body)
+    try:
+        store.set_settings(body)
+    except SecretNotConfigured as exc:
+        raise HTTPException(503, str(exc)) from exc
+    except SecretCannotDecrypt as exc:
+        raise HTTPException(503, str(exc)) from exc
+    if new_pw is not None:
+        store.set_password(new_pw)  # revokes every issued session
     return _mask_keys(store.get_settings())
 
 

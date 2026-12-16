@@ -177,15 +177,15 @@
               </template>
               <template v-else-if="column.key === 'status'">
                 <a-badge
-                  :status="record.status === 'running' ? 'processing'
+                  :status="['queued', 'running'].includes(record.status) ? 'processing'
                          : record.status === 'done' ? 'success' : 'error'"
-                  :text="record.status === 'running'
+                  :text="['queued', 'running'].includes(record.status)
                          ? `${record.done}/${record.total}`
                          : record.status"
                 />
               </template>
               <template v-else-if="column.key === 'op'">
-                <a-button size="small" :disabled="record.status !== 'done'"
+                <a-button size="small" :disabled="!['done', 'cancelled', 'failed'].includes(record.status)"
                           @click="viewScan(record)">查看</a-button>
               </template>
             </template>
@@ -218,13 +218,13 @@
               </template>
               <template v-else-if="column.key === 'status'">
                 <a-badge :status="{ running: 'processing', done: 'success' }[record.status] || 'error'"
-                         :text="record.status === 'running' ? `${record.done}/${record.total}` : record.status" />
+                         :text="['queued', 'running'].includes(record.status) ? `${record.done}/${record.total}` : record.status" />
               </template>
               <template v-else-if="column.key === 'found'">
                 <span :style="{ color: record.found ? 'var(--red)' : 'inherit' }">{{ record.found }}</span>
               </template>
               <template v-else-if="column.key === 'deep'">
-                <a-badge v-if="record.deep_status === 'running'" status="processing"
+                <a-badge v-if="['queued', 'running'].includes(record.deep_status)" status="processing"
                          :text="`深扫中 ${record.deep_done}/${record.deep_total}`" />
                 <a-tag v-else-if="record.deep_status === 'done'" color="green">已深扫</a-tag>
                 <a-tag v-else-if="record.deep_status === 'failed'" color="red">深扫失败</a-tag>
@@ -234,7 +234,7 @@
                 <a-space :size="6">
                   <a-button size="small" :disabled="record.status !== 'done'"
                             @click="expExpanded = expExpanded.includes(record.id) ? [] : [record.id]">查看</a-button>
-                  <a-button v-if="record.status === 'done' && record.deep_status !== 'running'"
+                  <a-button v-if="record.status === 'done' && !['queued', 'running'].includes(record.deep_status)"
                             size="small" @click="deepScan(record.id)">
                     {{ record.deep_status === 'done' ? '重新深扫' : '深扫' }}
                   </a-button>
@@ -383,7 +383,7 @@ const showExposure = ref(false)
 const expTargetIds = ref([])
 const expRuns = ref([])
 const expExpanded = ref([])
-const expRunning = computed(() => expRuns.value.some((r) => r.status === 'running'))
+const expRunning = computed(() => expRuns.value.some((r) => ['queued', 'running'].includes(r.status)))
 let timer = null
 let expTimer = null
 
@@ -575,7 +575,7 @@ async function loadExposure() {
   if (!expExpanded.value.length && expRuns.value.length) {
     expExpanded.value = [expRuns.value[0].id]
   }
-  const busy = expRuns.value.some(r => r.status === 'running' || r.deep_status === 'running')
+  const busy = expRuns.value.some(r => ['queued', 'running'].includes(r.status) || ['queued', 'running'].includes(r.deep_status))
   if (busy && !expTimer) {
     expTimer = setInterval(loadExposure, 4000)
   } else if (!busy && expTimer) {

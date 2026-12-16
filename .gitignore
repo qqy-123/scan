@@ -1,11 +1,15 @@
 __pycache__/
 *.pyc
 .venv/
+.env
 data.db
 screenshots/*.png
+rules/.*.lock
 frontend/node_modules/
 frontend/dist/
 web/node_modules/
 web/out/
 web/.next/
+*.egg-info/
+*.tsbuildinfo
 deploy_ssh.py

@@ -6,6 +6,7 @@ import ResultDetailView from './views/ResultDetailView.vue'
 import FingerprintsView from './views/FingerprintsView.vue'
 import SettingsView from './views/SettingsView.vue'
 import LoginView from './views/LoginView.vue'
+import api from './api'
 
 const router = createRouter({
   history: createWebHistory(),
@@ -57,12 +58,16 @@ const router = createRouter({
   ],
 })
 
-router.beforeEach((to) => {
-  if (to.name !== 'login' && !localStorage.getItem('scan_token')) {
-    return { name: 'login', query: { next: to.fullPath } }
-  }
-  if (to.name === 'login' && localStorage.getItem('scan_token')) {
-    return { name: 'dashboard' }
+router.beforeEach(async (to) => {
+  try {
+    await api.session()
+    if (to.name === 'login') return { name: 'dashboard' }
+    return true
+  } catch {
+    if (to.name !== 'login') {
+      return { name: 'login', query: { next: to.fullPath } }
+    }
+    return true
   }
 })
 
