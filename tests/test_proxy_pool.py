@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+
 import httpx
 import pytest
 
@@ -119,15 +121,23 @@ async def test_failed_proxy_is_cooled_down_and_skipped():
 @pytest.mark.asyncio
 async def test_warmup_excludes_unreachable_nodes():
     pool, children = _pool({
-        "http://a:8080": [httpx.ConnectError("down"), httpx.ConnectError("down")],
-        "http://b:8080": [_response("http://check/", status=204), _response()],
+        "http://a:8080": [
+            httpx.ConnectError("down"),
+            httpx.ConnectError("down"),
+        ],
+        "http://b:8080": [
+            _response("http://check/", status=204),
+            _response("http://check/", status=204),
+            _response("http://check/", status=204),
+            _response("http://check/", status=204),
+        ],
     }, warmup_urls=("http://check/",), max_attempts=2)
 
     response = await pool.get("https://example.com")
 
     assert response.extensions["scan_proxy"] == "http://b:8080"
-    assert len(children["http://a:8080"].calls) == 1
-    assert len(children["http://b:8080"].calls) == 2
+    assert len(children["http://a:8080"].calls) == 2
+    assert len(children["http://b:8080"].calls) == 5
     await pool.aclose()
 
 
@@ -135,8 +145,16 @@ async def test_warmup_excludes_unreachable_nodes():
 async def test_warmup_dead_node_stays_out_after_cooldown_expires():
     now = 100.0
     pool, children = _pool({
-        "http://a:8080": [httpx.ConnectError("down")],
-        "http://b:8080": [_response("http://check/", status=204), _response()],
+        "http://a:8080": [
+            httpx.ConnectError("down"),
+            httpx.ConnectError("down"),
+        ],
+        "http://b:8080": [
+            _response("http://check/", status=204),
+            _response("http://check/", status=204),
+            _response("http://check/", status=204),
+            _response("http://check/", status=204),
+        ],
     }, warmup_urls=("http://check/",), max_attempts=1,
         clock=lambda: now, cooldown_base=10)
 
@@ -147,8 +165,112 @@ async def test_warmup_dead_node_stays_out_after_cooldown_expires():
     for _ in range(4):
         response = await pool.get("https://example.com")
         assert response.extensions["scan_proxy"] == "http://b:8080"
-    assert len(children["http://a:8080"].calls) == 1
+    assert len(children["http://a:8080"].calls) == 2
     await pool.aclose()
+
+
+@pytest.mark.asyncio
+async def test_warmup_rejects_proxy_failing_concurrent_probes():
+    pool, children = _pool({
+        "http://a:8080": [
+            _response("http://check/", status=204),
+            httpx.ReadError("reset"),
+        ],
+        "http://b:8080": [
+            _response("http://check/", status=204),
+            _response("http://check/", status=204),
+            _response("http://check/", status=204),
+            _response("http://check/", status=204),
+        ],
+    }, warmup_urls=("http://check/",), max_attempts=1)
+
+    response = await pool.get("https://example.com")
+
+    assert response.extensions["scan_proxy"] == "http://b:8080"
+    assert len(children["http://a:8080"].calls) == 2
+    await pool.aclose()
+
+
+@pytest.mark.asyncio
+async def test_target_unreachable_reply_does_not_penalize_proxy():
+    pool, _ = _pool({
+        "http://a:8080": [
+            httpx.ProxyError(
+                "Proxy Server could not connect: Host unreachable."
+            )
+        ],
+        "http://b:8080": [],
+    }, max_attempts=2)
+
+    response = await pool.get("https://example.com")
+
+    assert response.extensions["scan_proxy"] == "http://b:8080"
+    assert pool._slots[0].healthy is True
+    assert pool._slots[0].failures == 0
+    assert pool._slots[0].cooldown_until == 0.0
+    await pool.aclose()
+
+
+@pytest.mark.asyncio
+async def test_saturated_healthy_slot_does_not_block_free_one():
+    class SlowChild(_Child):
+        async def get(self, url: str, **kwargs):
+            self.calls.append(url)
+            await asyncio.sleep(0.2)
+            return _response(url)
+
+    slow = SlowChild([])
+    fast = _Child([])
+    pool = RotatingProxyClient(
+        ["http://a:8080", "http://b:8080"],
+        lambda url: slow if url == "http://a:8080" else fast,
+        warmup_urls=(),
+        max_attempts=1,
+        slot_concurrency=1,
+    )
+    try:
+        first = asyncio.create_task(pool.get("https://example.com"))
+        await asyncio.sleep(0.01)
+        pool._index = 0
+        second = await asyncio.wait_for(
+            pool.get("https://example.com"), timeout=0.1
+        )
+        assert second.extensions["scan_proxy"] == "http://b:8080"
+        await first
+    finally:
+        await pool.aclose()
+
+
+@pytest.mark.asyncio
+async def test_slot_concurrency_limits_inflight_requests():
+    class SlowChild(_Child):
+        def __init__(self):
+            super().__init__([])
+            self.active = 0
+            self.max_active = 0
+
+        async def get(self, url: str, **kwargs):
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+            await asyncio.sleep(0.02)
+            self.active -= 1
+            return _response(url)
+
+    child = SlowChild()
+    pool = RotatingProxyClient(
+        ["http://a:8080"],
+        lambda url: child,
+        warmup_urls=(),
+        max_attempts=1,
+        slot_concurrency=2,
+    )
+    try:
+        await asyncio.gather(
+            *(pool.get("https://example.com") for _ in range(6))
+        )
+        assert child.max_active == 2
+    finally:
+        await pool.aclose()
 
 
 @pytest.mark.asyncio

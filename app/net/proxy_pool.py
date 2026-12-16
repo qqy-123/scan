@@ -18,14 +18,24 @@ logger = logging.getLogger(__name__)
 SUPPORTED_PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks5h"})
 TRANSPORT_ERRORS = (httpx.HTTPError, SOCKSError)
 DEFAULT_CHECK_URL = (
-    os.environ.get("SCAN_PROXY_CHECK_URL", "").strip() or "http://ip.3322.net"
+    os.environ.get("SCAN_PROXY_CHECK_URL", "").strip()
+    or "https://cp.cloudflare.com/generate_204"
 )
-FALLBACK_CHECK_URL = "https://cp.cloudflare.com/generate_204"
+FALLBACK_CHECK_URL = "http://ip.3322.net"
 WARMUP_CONCURRENCY = max(
     1, min(64, int(os.environ.get("SCAN_PROXY_WARMUP_CONCURRENCY", "16")))
 )
 WARMUP_TIMEOUT = max(
     1.0, float(os.environ.get("SCAN_PROXY_WARMUP_TIMEOUT", "6"))
+)
+SLOT_CONCURRENCY = max(
+    1, min(64, int(os.environ.get("SCAN_PROXY_SLOT_CONCURRENCY", "4")))
+)
+MAX_WARMUP_LATENCY = max(
+    1.0, float(os.environ.get("SCAN_PROXY_MAX_LATENCY", "5"))
+)
+WAIT_TIMEOUT = max(
+    1.0, float(os.environ.get("SCAN_PROXY_WAIT_TIMEOUT", "60"))
 )
 MAX_PROXY_ATTEMPTS = max(
     1, min(10, int(os.environ.get("SCAN_PROXY_MAX_ATTEMPTS", "3")))
@@ -82,10 +92,27 @@ def first_proxy(value: str | list[str] | tuple[str, ...] | None) -> str | None:
     return proxies[0] if proxies else None
 
 
+def _proxy_label(url: str) -> str:
+    parsed = urlsplit(url)
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port = f":{parsed.port}" if parsed.port else ""
+    return f"{parsed.scheme}://{host}{port}"
+
+
+def _target_side_proxy_error(exc: Exception) -> bool:
+    return (
+        isinstance(exc, httpx.ProxyError)
+        and "proxy server could not connect" in str(exc).lower()
+    )
+
+
 @dataclass
 class _ProxySlot:
     url: str
     client: httpx.AsyncClient
+    semaphore: asyncio.Semaphore
     healthy: bool = True
     failures: int = 0
     cooldown_until: float = 0.0
@@ -110,6 +137,9 @@ class RotatingProxyClient:
         warmup_urls: tuple[str, ...] | list[str] | None = None,
         warmup_timeout: float | None = None,
         warmup_concurrency: int | None = None,
+        slot_concurrency: int | None = None,
+        max_warmup_latency: float | None = None,
+        wait_timeout: float | None = None,
         cooldown_base: float | None = None,
         cooldown_max: float | None = None,
         clock=None,
@@ -117,8 +147,17 @@ class RotatingProxyClient:
         urls = list(dict.fromkeys(proxies))
         if not urls:
             raise ValueError("proxy pool must contain at least one proxy")
+        slot_limit = max(
+            1,
+            slot_concurrency
+            if slot_concurrency is not None else SLOT_CONCURRENCY,
+        )
         self._slots = [
-            _ProxySlot(url=url, client=client_factory(url))
+            _ProxySlot(
+                url=url,
+                client=client_factory(url),
+                semaphore=asyncio.Semaphore(slot_limit),
+            )
             for url in urls
         ]
         self._max_attempts = max(
@@ -142,6 +181,13 @@ class RotatingProxyClient:
             warmup_concurrency
             if warmup_concurrency is not None else WARMUP_CONCURRENCY,
         )
+        self._max_warmup_latency = (
+            max_warmup_latency
+            if max_warmup_latency is not None else MAX_WARMUP_LATENCY
+        )
+        self._wait_timeout = (
+            wait_timeout if wait_timeout is not None else WAIT_TIMEOUT
+        )
         self._cooldown_base = (
             cooldown_base if cooldown_base is not None else COOLDOWN_BASE
         )
@@ -154,18 +200,34 @@ class RotatingProxyClient:
         self._warmup_lock = asyncio.Lock()
         self._warmed = not self._warmup_urls
 
-    async def _check_slot(self, slot: _ProxySlot, sem: asyncio.Semaphore) -> bool:
+    async def _probe_warmup_url(self, slot: _ProxySlot, url: str) -> bool:
+        async with slot.semaphore:
+            try:
+                response = await slot.client.get(
+                    url, timeout=self._warmup_timeout
+                )
+            except (TargetNotAllowed, *TRANSPORT_ERRORS):
+                return False
+        return response.status_code < 500 and response.status_code != 407
+
+    async def _check_slot(
+        self, slot: _ProxySlot, sem: asyncio.Semaphore
+    ) -> float | None:
         async with sem:
             for url in self._warmup_urls:
-                try:
-                    response = await slot.client.get(
-                        url, timeout=self._warmup_timeout
+                started = time.monotonic()
+                passed = True
+                for _ in range(2):
+                    results = await asyncio.gather(
+                        self._probe_warmup_url(slot, url),
+                        self._probe_warmup_url(slot, url),
                     )
-                except (TargetNotAllowed, *TRANSPORT_ERRORS):
-                    continue
-                if response.status_code < 500 and response.status_code != 407:
-                    return True
-        return False
+                    if not all(results):
+                        passed = False
+                        break
+                if passed:
+                    return max(0.0, time.monotonic() - started)
+        return None
 
     async def warmup(self) -> None:
         if self._warmed:
@@ -175,29 +237,57 @@ class RotatingProxyClient:
             *(self._check_slot(slot, sem) for slot in self._slots)
         )
         now = self._clock()
-        available = sum(1 for ok in results if ok)
-        if available:
-            for slot, ok in zip(self._slots, results):
-                slot.healthy = ok
-                if ok:
+        passed = [
+            (slot, latency)
+            for slot, latency in zip(self._slots, results)
+            if latency is not None
+        ]
+        available = 0
+        if passed:
+            passed.sort(key=lambda item: item[1])
+            selected = [
+                (slot, latency)
+                for slot, latency in passed
+                if latency <= self._max_warmup_latency
+            ]
+            minimum = min(2, len(passed))
+            if len(selected) < minimum:
+                selected = passed[:minimum]
+            available = len(selected)
+            selected_urls = {slot.url for slot, _ in selected}
+            for slot in self._slots:
+                if slot.url in selected_urls:
+                    slot.healthy = True
                     slot.failures = 0
                     slot.cooldown_until = 0.0
                     slot.last_error = ""
                 else:
+                    slot.healthy = False
                     slot.failures = max(1, slot.failures + 1)
                     slot.cooldown_until = max(
                         slot.cooldown_until,
                         now + min(self._cooldown_max, self._cooldown_base * 4),
                     )
-                    slot.last_error = "warmup failed"
+                    slot.last_error = (
+                        "warmup too slow"
+                        if any(s.url == slot.url for s, _ in passed)
+                        else "warmup failed"
+                    )
         else:
             for slot in self._slots:
                 slot.healthy = True
+                slot.failures = 0
                 slot.cooldown_until = 0.0
+        labels = [
+            _proxy_label(slot.url)
+            for slot in self._slots
+            if slot.healthy
+        ]
         logger.info(
-            "proxy pool warmup: %d/%d available",
+            "proxy pool warmup: %d/%d available %s",
             available,
             len(self._slots),
+            labels,
         )
         self._warmed = True
 
@@ -208,10 +298,8 @@ class RotatingProxyClient:
             if not self._warmed:
                 await self.warmup()
 
-    async def _take_candidates(
-        self,
-        count: int,
-        exclude: set[str] | None = None,
+    async def _candidate_order(
+        self, exclude: set[str] | None = None
     ) -> list[int]:
         async with self._lock:
             total = len(self._slots)
@@ -257,7 +345,14 @@ class RotatingProxyClient:
                 + cooling_healthy
                 + fallback_ready
                 + fallback_cooling
-            )[:count]
+            )
+
+    async def _take_candidates(
+        self,
+        count: int,
+        exclude: set[str] | None = None,
+    ) -> list[int]:
+        return (await self._candidate_order(exclude))[:count]
 
     def _mark_failure(self, slot: _ProxySlot, exc: Exception) -> None:
         slot.failures += 1
@@ -266,7 +361,8 @@ class RotatingProxyClient:
             self._cooldown_max,
             self._cooldown_base * (2 ** exponent),
         )
-        slot.cooldown_until = self._clock() + delay
+        now = self._clock()
+        slot.cooldown_until = now + delay
         slot.last_error = f"{type(exc).__name__}: {exc}"
 
     def _mark_success(self, slot: _ProxySlot) -> None:
@@ -277,17 +373,47 @@ class RotatingProxyClient:
 
     async def get(self, url: str, **kwargs) -> httpx.Response:
         await self._ensure_warm()
-        candidates = await self._take_candidates(self._max_attempts)
+        order = await self._candidate_order()
+        if not order:
+            raise httpx.ProxyError("代理池中没有可用节点")
+        tried: set[int] = set()
+        attempts = 0
         last_exc: Exception | None = None
-        for index in candidates:
+        wait_deadline = time.monotonic() + self._wait_timeout
+        while attempts < self._max_attempts:
+            untried = [index for index in order if index not in tried]
+            if not untried:
+                break
+            healthy_untried = [
+                index for index in untried if self._slots[index].healthy
+            ]
+            group = healthy_untried or untried
+            index = next(
+                (
+                    candidate for candidate in group
+                    if not self._slots[candidate].semaphore.locked()
+                ),
+                None,
+            )
+            if index is None:
+                if time.monotonic() >= wait_deadline:
+                    break
+                await asyncio.sleep(0.02)
+                continue
+            tried.add(index)
+            attempts += 1
             slot = self._slots[index]
             try:
-                response = await slot.client.get(url, **kwargs)
+                async with slot.semaphore:
+                    response = await slot.client.get(url, **kwargs)
             except TargetNotAllowed:
                 raise
             except (httpx.HTTPError, SOCKSError) as exc:
                 last_exc = exc
-                self._mark_failure(slot, exc)
+                if _target_side_proxy_error(exc):
+                    slot.last_error = f"{type(exc).__name__}: {exc}"
+                else:
+                    self._mark_failure(slot, exc)
                 continue
             if response.status_code == 407:
                 last_exc = httpx.ProxyError(
@@ -307,8 +433,15 @@ class RotatingProxyClient:
 
     async def pick_proxy(self, exclude: set[str] | None = None) -> str | None:
         await self._ensure_warm()
-        selected = await self._take_candidates(1, exclude=exclude)
-        return self._slots[selected[0]].url if selected else None
+        order = await self._candidate_order(exclude)
+        if not order:
+            return None
+        healthy = [index for index in order if self._slots[index].healthy]
+        for group in (healthy, order):
+            for index in group:
+                if not self._slots[index].semaphore.locked():
+                    return self._slots[index].url
+        return self._slots[(healthy or order)[0]].url
 
     async def aclose(self) -> None:
         await asyncio.gather(
