@@ -5,6 +5,7 @@ import asyncio
 import httpx
 import pytest
 
+from app.net.dns import TargetDnsError
 from app.net.proxy_pool import RotatingProxyClient, parse_proxy_list
 
 
@@ -50,15 +51,18 @@ def _pool(outcomes_by_url, **kwargs):
 def test_parse_proxy_list_supports_multiline_comma_and_rejects_unknown_scheme():
     value = (
         "http://1.1.1.1:8080\n"
-        "socks5h://2.2.2.2:1080, http://1.1.1.1:8080\n"
+        "socks5h://2.2.2.2:1080, socks4://3.3.3.3:1080\n"
+        "socks4a://4.4.4.4:1080\n"
         "# comment\n"
     )
     assert parse_proxy_list(value) == [
         "http://1.1.1.1:8080",
         "socks5h://2.2.2.2:1080",
+        "socks4://3.3.3.3:1080",
+        "socks4a://4.4.4.4:1080",
     ]
     with pytest.raises(ValueError, match="不支持的代理协议"):
-        parse_proxy_list("socks4://1.1.1.1:1080")
+        parse_proxy_list("socks6://1.1.1.1:1080")
     with pytest.raises(ValueError, match="缺少端口"):
         parse_proxy_list("http://1.1.1.1")
 
@@ -76,6 +80,20 @@ async def test_rotates_to_next_proxy_after_transport_failure():
     assert response.extensions["scan_proxy"] == "http://b:8080"
     assert len(children["http://a:8080"].calls) == 1
     assert len(children["http://b:8080"].calls) == 1
+    await pool.aclose()
+
+
+@pytest.mark.asyncio
+async def test_socks4_dns_failure_moves_to_remote_dns_proxy():
+    pool, children = _pool({
+        "socks4://a:1080": [TargetDnsError("blocked locally")],
+        "socks5h://b:15001": [_response()],
+    }, max_attempts=1)
+
+    response = await pool.get("https://blocked.example/")
+
+    assert response.status_code == 200
+    assert response.extensions["scan_proxy"] == "socks5h://b:15001"
     await pool.aclose()
 
 

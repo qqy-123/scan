@@ -11,11 +11,17 @@ from urllib.parse import urlsplit
 import httpx
 from socksio.exceptions import SOCKSError
 
+from .dns import TargetDnsError
 from .policy import TargetNotAllowed
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks5h"})
+SUPPORTED_PROXY_SCHEMES = frozenset(
+    {"http", "https", "socks4", "socks4a", "socks5", "socks5h"}
+)
+REMOTE_DNS_SCHEMES = frozenset(
+    {"http", "https", "socks4a", "socks5", "socks5h"}
+)
 TRANSPORT_ERRORS = (httpx.HTTPError, SOCKSError)
 DEFAULT_CHECK_URL = (
     os.environ.get("SCAN_PROXY_CHECK_URL", "").strip()
@@ -68,7 +74,7 @@ def parse_proxy_list(
         if scheme not in SUPPORTED_PROXY_SCHEMES:
             raise ValueError(
                 f"不支持的代理协议：{scheme or '未指定'}"
-                "（支持 http/https/socks5/socks5h）"
+                "（支持 http/https/socks4/socks4a/socks5/socks5h）"
             )
         if not parsed.hostname:
             raise ValueError(f"代理地址缺少主机名：{item}")
@@ -102,10 +108,14 @@ def _proxy_label(url: str) -> str:
 
 
 def _target_side_proxy_error(exc: Exception) -> bool:
-    return (
+    return isinstance(exc, TargetDnsError) or (
         isinstance(exc, httpx.ProxyError)
         and "proxy server could not connect" in str(exc).lower()
     )
+
+
+def _supports_remote_dns(url: str) -> bool:
+    return urlsplit(url).scheme.lower() in REMOTE_DNS_SCHEMES
 
 
 @dataclass
@@ -378,10 +388,16 @@ class RotatingProxyClient:
             raise httpx.ProxyError("代理池中没有可用节点")
         tried: set[int] = set()
         attempts = 0
+        local_dns_failed = False
         last_exc: Exception | None = None
         wait_deadline = time.monotonic() + self._wait_timeout
         while attempts < self._max_attempts:
             untried = [index for index in order if index not in tried]
+            if local_dns_failed:
+                untried = [
+                    index for index in untried
+                    if _supports_remote_dns(self._slots[index].url)
+                ]
             if not untried:
                 break
             healthy_untried = [
@@ -410,7 +426,10 @@ class RotatingProxyClient:
                 raise
             except (httpx.HTTPError, SOCKSError) as exc:
                 last_exc = exc
-                if _target_side_proxy_error(exc):
+                if isinstance(exc, TargetDnsError):
+                    local_dns_failed = True
+                    attempts -= 1
+                elif _target_side_proxy_error(exc):
                     slot.last_error = f"{type(exc).__name__}: {exc}"
                 else:
                     self._mark_failure(slot, exc)

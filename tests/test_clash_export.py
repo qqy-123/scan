@@ -23,6 +23,20 @@ def test_clash_exporter_keeps_directly_supported_proxies():
                 "port": 1080,
             },
             {
+                "name": "socks4",
+                "type": "socks5",
+                "server": "1.2.3.5",
+                "port": 1080,
+                "version": 4,
+            },
+            {
+                "name": "socks4a",
+                "type": "socks5",
+                "server": "1.2.3.6",
+                "port": 1080,
+                "version": "4a",
+            },
+            {
                 "name": "auth-http",
                 "type": "http",
                 "server": "5.6.7.8",
@@ -43,6 +57,8 @@ def test_clash_exporter_keeps_directly_supported_proxies():
 
     assert urls == [
         "socks5h://1.2.3.4:1080",
+        "socks4://1.2.3.5:1080",
+        "socks4a://1.2.3.6:1080",
         "http://user:p%40ss@5.6.7.8:8080",
     ]
     assert skipped == {"vless": 1}

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import os
+from urllib.parse import urlsplit
 
 import httpx
 
 from .policy import validate_target_url
+from .socks4 import AsyncSOCKS4Transport
 
 SCAN_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -55,12 +57,21 @@ def make_target_client(
     API credentials and never sends platform cookies.
     """
     limits = httpx.Limits(max_connections=200, max_keepalive_connections=50)
-    transport = httpx.AsyncHTTPTransport(
-        verify=False,
-        proxy=proxy or None,
-        retries=0,
-        limits=limits,
-    )
+    scheme = urlsplit(proxy).scheme.lower() if proxy else ""
+    if scheme in {"socks4", "socks4a"}:
+        transport = AsyncSOCKS4Transport(
+            proxy,
+            remote_dns=scheme == "socks4a",
+            verify=False,
+            limits=limits,
+        )
+    else:
+        transport = httpx.AsyncHTTPTransport(
+            verify=False,
+            proxy=proxy or None,
+            retries=0,
+            limits=limits,
+        )
     guarded = GuardedTransport(
         transport,
         timeout=connect_timeout + read_timeout + 5,

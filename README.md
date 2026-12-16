@@ -53,13 +53,14 @@ cd web && npm ci && npm run build && cd ..
 
 ## 代理池与失效轮询
 
-扫描设置中的 `proxy` 支持直接填写代理池：每行一个 HTTP/HTTPS/SOCKS5/SOCKS5H 地址，也兼容原有的单个代理地址。
+扫描设置中的 `proxy` 支持直接填写代理池：每行一个 HTTP/HTTPS/SOCKS4/SOCKS4A/SOCKS5/SOCKS5H 地址，也兼容原有的单个代理地址。
 
 - **启动健康检查**：每轮扫描开始前优先用 HTTPS 目标并发检查代理节点，节点需连续通过两轮双并发探测，并按延迟过滤明显偏慢的节点；全部失败时才回退为全部参与探测。
 - **单节点并发限制**：默认每个代理最多同时承载 4 个请求，且请求会避开已占满的节点、优先使用其他空闲健康节点，避免公共代理被扫描并发打满后出现 `Malformed reply`、断连或超时。
 - **轮询与退避**：预热通过的节点按轮询顺序分配，每个目标默认最多尝试 3 个节点。代理握手失败或连接异常会让当前节点进入指数退避冷却，冷却结束后自动回到轮询；目标侧返回的 `Host unreachable` 等 SOCKS 应答不会误伤健康节点。
 - **浏览器一致出口**：存活探测成功后，Playwright 截图和抓包优先复用该目标成功的代理节点；截图失败时会换一个可用节点重试。
-- **远程 DNS**：从 Clash 导入 SOCKS5 节点时自动输出 `socks5h://`，域名由代理端解析。代理模式下若本机 DNS 污染或解析失败，不再拦截公网域名，但仍拒绝字面内网 IP 及 `localhost`、`.local`、`.internal` 等本地主机名。
+- **SOCKS4/4a 与 DNS**：Clash 中标注 `version: 4` / `4a` 的 SOCKS 节点分别导入为 `socks4://` / `socks4a://`，纯 SOCKS5 节点导入为 `socks5h://`（域名由代理端解析）。对必须本机解析的 SOCKS4 节点，扫描器依次通过阿里/腾讯 DoH、DNSPod/百度/114 UDP DNS 解析公网 A 记录并拒绝内网结果，避免本机 DNS 污染；若多个公网 DNS 仍无法解析，会自动改走 `socks5h://` 节点由代理端解析，TLS SNI 和 Host 始终保留原域名。
+- **远程 DNS 策略**：代理模式下若本机 DNS 污染或解析失败，不再拦截公网域名，但仍拒绝字面内网 IP 及 `localhost`、`.local`、`.internal` 等本地主机名。
 
 从 Clash Verge 导入可直接使用的节点：
 
@@ -67,7 +68,7 @@ cd web && npm ci && npm run build && cd ..
 .venv/bin/python tools/export_clash_proxies.py > /tmp/clash-proxies.txt
 ```
 
-脚本默认读取当前 Clash Verge 的 `clash-verge.yaml`，输出其中 `http` / `https` / `socks5` 节点，并跳过 `scan` 无法直接连接的 `trojan`、`vless` 等 Clash 专用协议节点。将输出内容粘贴到“系统配置 → 出站代理池”即可。
+脚本默认读取当前 Clash Verge 的 `clash-verge.yaml`，输出其中 `http` / `https` / SOCKS4 / SOCKS4a / SOCKS5 节点，并跳过 `scan` 无法直接连接的 `trojan`、`vless` 等 Clash 专用协议节点。将输出内容粘贴到“系统配置 → 出站代理池”即可。
 
 可调环境变量：`SCAN_PROXY_MAX_ATTEMPTS`（单目标最多尝试节点数，默认 3）、`SCAN_PROXY_SLOT_CONCURRENCY`（单节点并发上限，默认 4）、`SCAN_PROXY_WARMUP_CONCURRENCY`（预热并发，默认 16）、`SCAN_PROXY_WARMUP_TIMEOUT`（单次预热超时，默认 6 秒）、`SCAN_PROXY_MAX_LATENCY`（预热延迟上限，默认 5 秒）、`SCAN_PROXY_CHECK_URL`（健康检查地址）、`SCAN_PROXY_COOLDOWN_BASE`、`SCAN_PROXY_COOLDOWN_MAX`。
 

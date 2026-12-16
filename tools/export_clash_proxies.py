@@ -9,7 +9,7 @@ from urllib.parse import quote
 
 import yaml
 
-SUPPORTED_CLASH_TYPES = {"http", "https", "socks5", "socks5h"}
+SUPPORTED_CLASH_TYPES = {"http", "https", "socks4", "socks4a", "socks5", "socks5h"}
 
 
 def default_clash_config() -> Path:
@@ -46,7 +46,16 @@ def _format_proxy_url(proxy: dict) -> str | None:
         return None
     if ":" in server and not server.startswith("["):
         server = f"[{server}]"
-    scheme = "socks5h" if kind == "socks5" else kind
+    if kind == "socks5":
+        version = str(proxy.get("version") or "5").strip().lower()
+        if version in {"4", "socks4"}:
+            scheme = "socks4"
+        elif version in {"4a", "socks4a"}:
+            scheme = "socks4a"
+        else:
+            scheme = "socks5h"
+    else:
+        scheme = kind
     username = proxy.get("username")
     auth = ""
     if username is not None:
