@@ -52,6 +52,12 @@ COOLDOWN_BASE = max(
 COOLDOWN_MAX = max(
     COOLDOWN_BASE, float(os.environ.get("SCAN_PROXY_COOLDOWN_MAX", "300"))
 )
+MAX_BODY_BYTES = max(
+    65536, int(os.environ.get("SCAN_PROXY_MAX_BODY_BYTES", "500000"))
+)
+REQUEST_TIMEOUT = max(
+    5.0, float(os.environ.get("SCAN_PROXY_REQUEST_TIMEOUT", "30"))
+)
 
 
 def parse_proxy_list(
@@ -116,6 +122,34 @@ def _target_side_proxy_error(exc: Exception) -> bool:
 
 def _supports_remote_dns(url: str) -> bool:
     return urlsplit(url).scheme.lower() in REMOTE_DNS_SCHEMES
+
+
+async def _bounded_response(
+    response: httpx.Response, max_bytes: int
+) -> httpx.Response:
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in response.aiter_bytes():
+        if total < max_bytes:
+            piece = chunk[:max_bytes - total]
+            chunks.append(piece)
+            total += len(piece)
+        if total >= max_bytes:
+            break
+    body = b"".join(chunks)
+    headers = httpx.Headers(
+        (key, value)
+        for key, value in response.headers.multi_items()
+        if key.lower() not in {"content-encoding", "content-length"}
+    )
+    headers["content-length"] = str(len(body))
+    return httpx.Response(
+        response.status_code,
+        headers=headers,
+        content=body,
+        extensions=dict(response.extensions),
+        request=response.request,
+    )
 
 
 @dataclass
@@ -421,7 +455,7 @@ class RotatingProxyClient:
             slot = self._slots[index]
             try:
                 async with slot.semaphore:
-                    response = await slot.client.get(url, **kwargs)
+                    response = await self._request_once(slot, url, **kwargs)
             except TargetNotAllowed:
                 raise
             except (httpx.HTTPError, SOCKSError) as exc:
@@ -449,6 +483,25 @@ class RotatingProxyClient:
         if isinstance(last_exc, httpx.HTTPError):
             raise last_exc
         raise httpx.ProxyError(f"代理池尝试均失败：{last_exc}") from last_exc
+
+    async def _request_once(
+        self, slot: _ProxySlot, url: str, **kwargs
+    ) -> httpx.Response:
+        request = httpx.Request("GET", url)
+
+        async def read() -> httpx.Response:
+            if hasattr(slot.client, "stream"):
+                async with slot.client.stream("GET", url, **kwargs) as response:
+                    return await _bounded_response(response, MAX_BODY_BYTES)
+            return await slot.client.get(url, **kwargs)
+
+        try:
+            return await asyncio.wait_for(read(), timeout=REQUEST_TIMEOUT)
+        except asyncio.TimeoutError as exc:
+            raise httpx.ReadTimeout(
+                f"proxy request exceeded {REQUEST_TIMEOUT:g}s total timeout",
+                request=request,
+            ) from exc
 
     async def pick_proxy(self, exclude: set[str] | None = None) -> str | None:
         await self._ensure_warm()

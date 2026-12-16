@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 
 import httpx
 import pytest
 
 from app.net.dns import TargetDnsError
-from app.net.proxy_pool import RotatingProxyClient, parse_proxy_list
+from app.net.proxy_pool import (
+    MAX_BODY_BYTES,
+    RotatingProxyClient,
+    parse_proxy_list,
+)
 
 
 def _response(url: str = "https://example.com", status: int = 200) -> httpx.Response:
@@ -95,6 +100,60 @@ async def test_socks4_dns_failure_moves_to_remote_dns_proxy():
     assert response.status_code == 200
     assert response.extensions["scan_proxy"] == "socks5h://b:15001"
     await pool.aclose()
+
+
+@pytest.mark.asyncio
+async def test_proxy_response_body_is_bounded():
+    def handler(request):
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/octet-stream"},
+            content=b"x" * (MAX_BODY_BYTES + 100_000),
+            request=request,
+        )
+
+    child = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    pool = RotatingProxyClient(
+        ["http://a:8080"],
+        lambda _url: child,
+        warmup_urls=(),
+    )
+    try:
+        response = await pool.get("https://example.com/big.bin")
+        assert response.status_code == 200
+        assert len(response.content) == MAX_BODY_BYTES
+    finally:
+        await pool.aclose()
+
+
+@pytest.mark.asyncio
+async def test_proxy_response_gzip_body_is_decoded_once_and_bounded():
+    compressed = gzip.compress(b"a" * (MAX_BODY_BYTES + 50_000))
+
+    def handler(request):
+        return httpx.Response(
+            200,
+            headers={
+                "content-type": "text/html",
+                "content-encoding": "gzip",
+            },
+            content=compressed,
+            request=request,
+        )
+
+    child = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    pool = RotatingProxyClient(
+        ["http://a:8080"],
+        lambda _url: child,
+        warmup_urls=(),
+    )
+    try:
+        response = await pool.get("https://example.com/gzip")
+        assert len(response.content) == MAX_BODY_BYTES
+        assert response.text.startswith("aaaaaaaa")
+        assert "content-encoding" not in response.headers
+    finally:
+        await pool.aclose()
 
 
 @pytest.mark.asyncio

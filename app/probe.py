@@ -21,11 +21,55 @@ RETRYABLE_TRANSPORT_ERRORS = (
     "ProxyError",
     "RemoteProtocolError",
 )
+MAX_PROBE_BYTES = 500_000
 
 
 def _title(html: str) -> str:
     m = TITLE_RE.search(html)
     return re.sub(r"\s+", " ", m.group(1)).strip() if m else ""
+
+
+async def _get_bounded(
+    client: httpx.AsyncClient, url: str
+) -> httpx.Response:
+    timeout = client.timeout
+    total_timeout = (
+        (timeout.connect or 8) + (timeout.read or 15) + 5
+    )
+    request = httpx.Request("GET", url)
+
+    async def read() -> httpx.Response:
+        async with client.stream("GET", url) as response:
+            chunks: list[bytes] = []
+            total = 0
+            async for chunk in response.aiter_bytes():
+                if total < MAX_PROBE_BYTES:
+                    piece = chunk[:MAX_PROBE_BYTES - total]
+                    chunks.append(piece)
+                    total += len(piece)
+                if total >= MAX_PROBE_BYTES:
+                    break
+            body = b"".join(chunks)
+            headers = httpx.Headers(
+                (key, value)
+                for key, value in response.headers.multi_items()
+                if key.lower() not in {"content-encoding", "content-length"}
+            )
+            headers["content-length"] = str(len(body))
+            return httpx.Response(
+                response.status_code,
+                headers=headers,
+                content=body,
+                extensions=dict(response.extensions),
+                request=response.request,
+            )
+
+    try:
+        return await asyncio.wait_for(read(), timeout=total_timeout)
+    except asyncio.TimeoutError as exc:
+        raise httpx.ReadTimeout(
+            "total request timeout", request=request
+        ) from exc
 
 
 async def fetch(client: httpx.AsyncClient, url: str,
@@ -58,7 +102,13 @@ async def fetch(client: httpx.AsyncClient, url: str,
                         await validate_target_url(current, via_proxy=True)
                     else:
                         await validate_target_url(current)
-                    resp = await client.get(current)
+                    if (
+                        hasattr(client, "stream")
+                        and not getattr(client, "is_rotating_pool", False)
+                    ):
+                        resp = await _get_bounded(client, current)
+                    else:
+                        resp = await client.get(current)
                     used_proxy = resp.extensions.get("scan_proxy") or used_proxy
                     if resp.status_code not in {301, 302, 303, 307, 308}:
                         break
