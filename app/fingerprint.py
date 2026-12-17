@@ -801,6 +801,8 @@ def postprocess(hits: list) -> list:
                 detected.add(imp)
 
     for name in list(detected):
+        if name not in by_name:
+            continue
         if by_name[name]["score"] < CONFIRMED:
             continue
         for exc in rules.get(name, {}).get("excludes", []):

@@ -17,6 +17,12 @@ DEEP_PROBE_CONCURRENCY = max(
     1,
     min(16, int(os.environ.get("SCAN_PROBE_PATH_CONCURRENCY", "4"))),
 )
+FAVICON_TIMEOUT = max(
+    3.0, float(os.environ.get("SCAN_FAVICON_TIMEOUT", "15"))
+)
+DEEP_PROBE_TIMEOUT = max(
+    10.0, float(os.environ.get("SCAN_PROBE_DEEP_TIMEOUT", "90"))
+)
 
 
 async def run_scan(scan_id: int):
@@ -196,8 +202,15 @@ async def _finish_alive(scan, opts, cfg, client, shot_sem, probe_sem,
     if want_fp:
         # fallback: httpx signals only
         if signals is None:
-            favicon_hash = await probe.fetch_favicon_hash(
-                client, resp["final_url"], resp.get("html", ""))
+            try:
+                favicon_hash = await asyncio.wait_for(
+                    probe.fetch_favicon_hash(
+                        client, resp["final_url"], resp.get("html", "")
+                    ),
+                    timeout=FAVICON_TIMEOUT,
+                )
+            except asyncio.TimeoutError:
+                favicon_hash = None
             signals = fp.signals_from_response(resp, favicon_hash)
 
         matched = fp.match(signals)
@@ -221,8 +234,15 @@ async def _finish_alive(scan, opts, cfg, client, shot_sem, probe_sem,
                     hits.append(h)
             baseline = (await probe.probe_baseline(
                 client, base, probe_sem)) if deep else None
-            hits.extend(await _probe_deep_paths(
-                client, base, deep, baseline, probe_sem))
+            try:
+                hits.extend(await asyncio.wait_for(
+                    _probe_deep_paths(
+                        client, base, deep, baseline, probe_sem
+                    ),
+                    timeout=DEEP_PROBE_TIMEOUT,
+                ))
+            except asyncio.TimeoutError:
+                pass
 
         fps = fp.postprocess(hits)
         result["fingerprints"] = fps
